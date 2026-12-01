@@ -97,6 +97,9 @@
 
 using IBackendPatch = NativePatch;
 
+// Defined in main.cpp: the socket carrying the frontend-provided presentation ring handles.
+int GetPresentBufferFd();
+
 static EmulationSession s_instance;
 
 // Android Multiplayer which can be initialized with parameters
@@ -151,22 +154,42 @@ void EmulationSession::SetNativeWindow(ANativeWindow* native_window) {
     m_native_window = native_window;
 }
 
-void EmulationSession::SetBackendWindow(int width, int height) {
-    if (width > 0 && height > 0) {
-        if (m_backend_window) {
-            ANativeWindow* window = m_backend_window->getNativeWindow();
-            int w = ANativeWindow_getWidth(window);
-            int h = ANativeWindow_getHeight(window);
-            if (w == width && h == height) {
-                return;
-            }
+void EmulationSession::SetPresentRing(int width, int height,
+                                      std::vector<AHardwareBuffer*> buffers) {
+    m_present_width = width;
+    m_present_height = height;
+    ++m_present_generation;
+    m_present_buffers = std::move(buffers);
+    SetNativeWindow(nullptr);
+    SurfaceChanged();
+}
+
+void EmulationSession::ClearPresentRing() {
+    m_present_width = 0;
+    m_present_height = 0;
+    ++m_present_generation;
+    for (AHardwareBuffer* buffer : m_present_buffers) {
+        if (buffer) {
+            AHardwareBuffer_release(buffer);
         }
-        m_backend_window = std::make_unique<BackendWindow>(width, height);
-        SetNativeWindow(m_backend_window->getNativeWindow());
-    } else {
-        SetNativeWindow(nullptr);
-        m_backend_window.reset(nullptr);
     }
+    m_present_buffers.clear();
+    SurfaceChanged();
+}
+
+std::optional<Vulkan::PresentRingConfig> EmulationSession::GetPresentRingConfig() const {
+    if (m_present_buffers.empty() || m_present_width == 0 || m_present_height == 0) {
+        return std::nullopt;
+    }
+    Vulkan::PresentRingConfig config{
+        .width = static_cast<u32>(m_present_width),
+        .height = static_cast<u32>(m_present_height),
+        .generation = m_present_generation,
+    };
+#ifdef __ANDROID__
+    config.buffers = m_present_buffers;
+#endif
+    return config;
 }
 
 void EmulationSession::InitializeGpuDriver(const std::string& hook_lib_dir,
@@ -221,10 +244,11 @@ int EmulationSession::ShadersBuilding() {
 }
 
 void EmulationSession::SurfaceChanged() {
-    if (!IsRunning()) {
+    if (!IsRunning() || !m_window) {
         return;
     }
-    m_window->OnSurfaceChanged(m_native_window);
+    // Presentation ring mode: the frontend owns the window; only the render size changes here.
+    m_window->SetFramebufferSize(m_present_width, m_present_height);
 }
 
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
@@ -294,8 +318,15 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
                                                                const bool frontend_initiated) {
     std::scoped_lock lock(m_mutex);
 
-    // Create the render window.
-    m_window = std::make_unique<EmuWindow_Android>(m_native_window, m_vulkan_library);
+    // Create the render window. The frontend owns the Android window and buffer allocation now:
+    // the backend only renders into the frontend-provided ring, so there is no ANativeWindow.
+    m_window = std::make_unique<EmuWindow_Android>(nullptr, m_vulkan_library);
+    m_window->SetFramebufferSize(m_present_width, m_present_height);
+
+    Vulkan::SetPresentRingProvider([this] { return GetPresentRingConfig(); });
+    Vulkan::SetPresentRingFrameCallback([](u32 index) {
+        FrontendClient::Instance().Graphics_frameReady(static_cast<int32_t>(index));
+    });
 
     // Initialize system.
     jauto android_keyboard = std::make_unique<Common::Android::SoftwareKeyboard::AndroidKeyboard>();
@@ -357,6 +388,9 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+
+    Vulkan::SetPresentRingProvider({});
+    Vulkan::SetPresentRingFrameCallback({});
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -829,15 +863,38 @@ void Binder::NativeLibrary_run(const std::string& path, int32_t programIndex, bo
     return;
 }
 
-void Binder::NativeLibrary_surfaceChanged(int32_t width, int32_t height) {
-    EmulationSession::GetInstance().SetBackendWindow(width, height);
-    EmulationSession::GetInstance().SurfaceChanged();
+void Binder::Graphics_configureRing(int32_t width, int32_t height, int32_t format, int32_t count,
+                                    bool* ret) {
+    *ret = false;
+    if (width <= 0 || height <= 0 || count <= 0) {
+        return;
+    }
+    std::vector<AHardwareBuffer*> buffers;
+    buffers.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; i++) {
+        AHardwareBuffer* buffer = nullptr;
+        if (AHardwareBuffer_recvHandleFromUnixSocket(GetPresentBufferFd(), &buffer) != 0 ||
+            buffer == nullptr) {
+            for (AHardwareBuffer* received : buffers) {
+                AHardwareBuffer_release(received);
+            }
+            LOG_ERROR(Frontend, "Graphics: failed to receive presentation buffer {}", i);
+            return;
+        }
+        buffers.push_back(buffer);
+    }
+    EmulationSession::GetInstance().SetPresentRing(width, height, std::move(buffers));
+    *ret = true;
     return;
 }
 
-void Binder::NativeLibrary_surfaceDestroyed() {
-    EmulationSession::GetInstance().SetBackendWindow(0, 0);
-    EmulationSession::GetInstance().SurfaceChanged();
+void Binder::Graphics_teardownRing() {
+    EmulationSession::GetInstance().ClearPresentRing();
+    return;
+}
+
+void Binder::Graphics_bufferReleased(int32_t index) {
+    Vulkan::NotifyPresentRingBufferReleased(static_cast<u32>(index));
     return;
 }
 
@@ -1214,15 +1271,6 @@ void Binder::NativeLibrary_isUpdateCheckerEnabled(bool* ret) {
     return;
 }
 
-void Binder::NativeLibrary_isNightlyBuild(bool* ret) {
-#ifdef NIGHTLY_BUILD
-    *ret = true;
-#else
-    *ret = false;
-#endif
-    return;
-}
-
 void Binder::NativeLibrary_getBuildVersion(std::string* ret) {
     *ret = Common::g_build_version;
     return;
@@ -1242,26 +1290,6 @@ void Binder::NativeLibrary_submitInlineKeyboardText(const std::string& text) {
 
 void Binder::NativeLibrary_submitInlineKeyboardInput(int32_t key_code) {
     EmulationSession::GetInstance().SoftwareKeyboard()->SubmitInlineKeyboardInput(key_code);
-    return;
-}
-
-void Binder::NativeLibrary_initializeEmptyUserDirectory() {
-    const auto nand_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir);
-    auto vfs_nand_dir = EmulationSession::GetInstance().System().GetFilesystem()->OpenDirectory(
-        Common::FS::PathToUTF8String(nand_dir), FileSys::OpenMode::Read);
-
-    const auto user_id = EmulationSession::GetInstance().System().GetProfileManager().GetUser(
-        static_cast<std::size_t>(0));
-    ASSERT(user_id);
-
-    const auto user_save_data_path = FileSys::SaveDataFactory::GetFullPath(
-        {}, vfs_nand_dir, FileSys::SaveDataSpaceId::User, FileSys::SaveDataType::Account, 1,
-        user_id->AsU128(), 0);
-
-    const auto full_path = Common::FS::ConcatPathSafe(nand_dir, user_save_data_path);
-    if (!Common::FS::CreateParentDirs(full_path)) {
-        LOG_WARNING(Frontend, "Failed to create full path of the default user's save directory");
-    }
     return;
 }
 
@@ -1297,12 +1325,6 @@ void Binder::NativeLibrary_playTimeManagerGetPlayTime(const std::string& program
         u64 program_id = EmulationSession::GetProgramId(programId);
         *ret = static_cast<int64_t>(play_time_manager->GetPlayTime(program_id));
     }
-    return;
-}
-
-void Binder::NativeLibrary_playTimeManagerGetCurrentTitleId(int64_t* ret) {
-    *ret = static_cast<int64_t>(
-        EmulationSession::GetInstance().System().GetApplicationProcessProgramID());
     return;
 }
 
@@ -1636,12 +1658,6 @@ void Binder::NativeLibrary_getUserUsername(const std::string& uuid, std::string*
     return;
 }
 
-void Binder::NativeLibrary_getUserCount(int64_t* ret) {
-    auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
-    *ret = static_cast<int64_t>(manager.GetUserCount());
-    return;
-}
-
 void Binder::NativeLibrary_canCreateUser(bool* ret) {
     auto& manager = EmulationSession::GetInstance().System().GetProfileManager();
     *ret = manager.CanSystemRegisterUser();
@@ -1960,11 +1976,6 @@ void Binder::NetPlayManager_netPlayIsJoined(bool* ret) {
     return;
 }
 
-void Binder::NetPlayManager_netPlayIsHostedRoom(bool* ret) {
-    *ret = multiplayer && multiplayer->NetPlayIsHostedRoom();
-    return;
-}
-
 void Binder::NetPlayManager_netPlaySendMessage(const std::string& msg) {
     if (multiplayer) {
         multiplayer->NetPlaySendMessage(msg);
@@ -2027,26 +2038,19 @@ void Binder::GpuDriverHelper_supportsCustomDriverLoading(bool* ret) {
 void Binder::GpuDriverHelper_getSystemDriverInfo(const std::string& hookLibPath, std::vector<std::string>* ret) {
     *ret = std::vector<std::string>(2);
 #ifdef ARCHITECTURE_arm64
-    AImageReader* image_reader = nullptr;
-    ANativeWindow* native_window = nullptr;
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
-    AImageReader_newWithUsage(1, 1, AIMAGE_FORMAT_RGBA_8888, usage, 2, &image_reader);
-    AImageReader_getWindow(image_reader, &native_window);
+    // Driver probing needs no Android window: the frontend owns the platform layer, so query the
+    // candidate driver headlessly (a null surface selects a graphics-only device).
     const char* file_redirect_dir_{};
     int featureFlags{};
     auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hookLibPath.c_str(),
                                              nullptr, nullptr, file_redirect_dir_, nullptr);
     auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
-    auto window =
-        std::make_unique<EmuWindow_Android>(native_window, driver_library);
 
     Vulkan::vk::InstanceDispatch dld;
     Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
         *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
 
-    auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
-
-    auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
+    auto device = Vulkan::CreateDevice(vk_instance, dld, VK_NULL_HANDLE);
 
     auto driver_version = device.GetDriverVersion();
     auto version_string =
@@ -2057,8 +2061,7 @@ void Binder::GpuDriverHelper_getSystemDriverInfo(const std::string& hookLibPath,
     (*ret)[0] = version_string;
     (*ret)[1] = driver_name;
 
-    window.reset();
-    AImageReader_delete(image_reader);
+
 #else
     (*ret)[0] = "1.1.0"; // Assume lowest Vulkan level
     (*ret)[1] = "generic";
@@ -2068,31 +2071,23 @@ void Binder::GpuDriverHelper_getSystemDriverInfo(const std::string& hookLibPath,
 
 void Binder::GpuDriverHelper_getGpuModel(const std::string& hookLibPath, std::string* ret) {
 #ifdef ARCHITECTURE_arm64
-    AImageReader* image_reader = nullptr;
-    ANativeWindow* native_window = nullptr;
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
-    AImageReader_newWithUsage(1, 1, AIMAGE_FORMAT_RGBA_8888, usage, 2, &image_reader);
-    AImageReader_getWindow(image_reader, &native_window);
+    // Driver probing needs no Android window: the frontend owns the platform layer, so query the
+    // candidate driver headlessly (a null surface selects a graphics-only device).
     const char* file_redirect_dir_{};
     int featureFlags{};
     auto handle = adrenotools_open_libvulkan(RTLD_NOW, featureFlags, nullptr, hookLibPath.c_str(),
                                              nullptr, nullptr, file_redirect_dir_, nullptr);
     auto driver_library = std::make_shared<Common::DynamicLibrary>(handle);
-    auto window =
-        std::make_unique<EmuWindow_Android>(native_window, driver_library);
 
     Vulkan::vk::InstanceDispatch dld;
     Vulkan::vk::Instance vk_instance = Vulkan::CreateInstance(
         *driver_library, dld, VK_API_VERSION_1_1, Core::Frontend::WindowSystemType::Android);
 
-    auto surface = Vulkan::CreateSurface(vk_instance, window->GetWindowInfo());
-
-    auto device = Vulkan::CreateDevice(vk_instance, dld, *surface);
+    auto device = Vulkan::CreateDevice(vk_instance, dld, VK_NULL_HANDLE);
 
     *ret = std::string{device.GetModelName()};
 
-    window.reset();
-    AImageReader_delete(image_reader);
+
 #else
     *ret = "no-info";
 #endif

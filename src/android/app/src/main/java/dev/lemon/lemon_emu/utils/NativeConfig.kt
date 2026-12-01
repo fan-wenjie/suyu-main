@@ -456,15 +456,6 @@ object NativeConfig {
      * Gets the global layout of the touch controls, or the one a game saved for itself.
      * @param global True for the global layout, false for the game's own.
      */
-    fun getOverlayControlDataFor(global: Boolean): Array<OverlayControlData> {
-        try {
-            return Backend.stub.NativeConfig_getOverlayControlDataFor(global)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return emptyArray()
-        }
-    }
-
     /** Replaces the global layout of the touch controls, or the game's own one. */
     fun setOverlayControlDataFor(
         overlayControlData: Array<OverlayControlData>,

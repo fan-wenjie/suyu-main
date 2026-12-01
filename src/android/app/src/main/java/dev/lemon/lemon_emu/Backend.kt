@@ -29,24 +29,136 @@ object Backend : HandlerThread("Backend"), OnFileDescriptorEventListener {
 
     private lateinit var fileDescriptorFd: ParcelFileDescriptor
 
-    private lateinit var hardwareBufferFd: ParcelFileDescriptor
+    /// Frontend -> backend channel carrying the presentation-ring AHardwareBuffer handles.
+    private lateinit var presentBufferFd: ParcelFileDescriptor
 
     private lateinit var vibratorFd: ParcelFileDescriptor
 
     private var surface = WeakReference<SurfaceHolder>(null)
 
-    private fun recvHardwareBuffer(): HardwareBuffer? {
-        return nativeRecvHardwareBuffer(hardwareBufferFd.fd)
-    }
+    /// The presentation ring: buffers the app process owns (gralloc lives here) and the backend
+    /// imports as Vulkan images. The frontend presents them itself; the backend never touches an
+    /// Android window or an AImageReader.
+    private var presentBuffers: Array<HardwareBuffer?> = emptyArray()
+    private var presentWidth = 0
+    private var presentHeight = 0
+
+    /// Handed back only after the next frame is on screen, so the compositor can finish reading
+    /// the displayed one while the backend already fills another slot.
+    private var pendingRelease = -1
+
+    private const val PRESENT_RING_SIZE = 3
+    private const val PRESENT_FORMAT = HardwareBuffer.RGBA_8888
 
     fun sendFileDescriptor(fd: ParcelFileDescriptor) {
         nativeSendFileDescriptor(fileDescriptorFd.fd, fd.fd)
     }
 
-    fun setSurface(surface: SurfaceHolder?) {
+    fun handleSurfaceChanged(holder: SurfaceHolder?) {
         Handler(looper).post {
-            this.surface = WeakReference(surface)
+            surface = WeakReference(holder)
+            if (holder == null) {
+                teardownRing()
+                return@post
+            }
+            val size = holder.surfaceFrame
+            if (size.width() > 0 && size.height() > 0) {
+                configureRing(size.width(), size.height())
+            }
         }
+    }
+
+    fun handleSurfaceDestroyed() {
+        Handler(looper).post {
+            teardownRing()
+            surface = WeakReference(null)
+        }
+    }
+
+    private fun configureRing(width: Int, height: Int) {
+        if (width == presentWidth && height == presentHeight && presentBuffers.isNotEmpty()) {
+            return
+        }
+        teardownRing()
+
+        // Gralloc allocation stays in the app process; the backend only imports the handles.
+        // minSdk is 29, so the composer-overlay usage bit is always available.
+        val usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
+            HardwareBuffer.USAGE_COMPOSER_OVERLAY
+
+        val buffers = arrayOfNulls<HardwareBuffer>(PRESENT_RING_SIZE)
+        for (i in buffers.indices) {
+            val buffer = nativeAllocatePresentBuffer(width, height, PRESENT_FORMAT, usage.toLong())
+            if (buffer == null) {
+                buffers.forEach { it?.close() }
+                return
+            }
+            buffers[i] = buffer
+            nativeSendPresentBuffer(presentBufferFd.fd, buffer)
+        }
+        try {
+            if (!stub.Graphics_configureRing(width, height, PRESENT_FORMAT, PRESENT_RING_SIZE)) {
+                buffers.forEach { it?.close() }
+                return
+            }
+        } catch (e: RemoteException) {
+            Backend.handleException(e)
+            buffers.forEach { it?.close() }
+            return
+        }
+        presentBuffers = buffers
+        presentWidth = width
+        presentHeight = height
+        pendingRelease = -1
+    }
+
+    private fun teardownRing() {
+        if (presentBuffers.isEmpty()) {
+            return
+        }
+        presentBuffers.forEach { it?.close() }
+        presentBuffers = emptyArray()
+        presentWidth = 0
+        presentHeight = 0
+        pendingRelease = -1
+        try {
+            stub.Graphics_teardownRing()
+        } catch (e: RemoteException) {
+            Backend.handleException(e)
+        }
+    }
+
+    /// Called from the frontend dispatcher (backend -> frontend IPC) when a frame is ready.
+    fun onFrameReady(index: Int) {
+        Handler(looper).post { presentFrame(index) }
+    }
+
+    private fun presentFrame(index: Int) {
+        val buffer = presentBuffers.getOrNull(index) ?: return
+        if (buffer.isClosed) {
+            return
+        }
+        surface.get()?.let { holder ->
+            if (holder.surface.isValid) {
+                Bitmap.wrapHardwareBuffer(buffer, null)?.let { bitmap ->
+                    holder.unlockCanvasAndPost(holder.lockHardwareCanvas().apply {
+                        drawBitmap(bitmap, 0f, 0f, null)
+                    })
+                    bitmap.recycle()
+                }
+            }
+        }
+        // A newer frame is on screen now: give the previous slot back to the renderer.
+        if (pendingRelease >= 0) {
+            try {
+                stub.Graphics_bufferReleased(pendingRelease)
+            } catch (e: RemoteException) {
+                Backend.handleException(e)
+                return
+            }
+        }
+        pendingRelease = index
     }
 
     override fun onFileDescriptorEvents(fd: FileDescriptor, events: Int): Int {
@@ -67,28 +179,6 @@ object Backend : HandlerThread("Backend"), OnFileDescriptorEventListener {
                             e.printStackTrace()
                         }
                     }.start()
-                }
-
-                hardwareBufferFd.fileDescriptor -> {
-                    val buffer = recvHardwareBuffer()
-                    if (buffer == null) {
-                        // The backend is gone (or the channel broke): nothing can be rendered any
-                        // more, so leave instead of spinning on a dead socket.
-                        LemonApplication.application.exit()
-                        return -1
-                    }
-                    buffer.use {
-                        this.surface.get()?.run {
-                            if (surface.isValid) {
-                                Bitmap.wrapHardwareBuffer(it, null)?.let { bitmap ->
-                                    unlockCanvasAndPost(lockHardwareCanvas().apply {
-                                        drawBitmap(bitmap, 0f, 0f, null)
-                                    })
-                                    bitmap.recycle()
-                                }
-                            }
-                        }
-                    }
                 }
 
                 vibratorFd.fileDescriptor -> {
@@ -116,7 +206,6 @@ object Backend : HandlerThread("Backend"), OnFileDescriptorEventListener {
         val events = OnFileDescriptorEventListener.EVENT_INPUT
         val queue = this.looper.queue
         queue.addOnFileDescriptorEventListener(fileDescriptorFd.fileDescriptor, events, this)
-        queue.addOnFileDescriptorEventListener(hardwareBufferFd.fileDescriptor, events, this)
         queue.addOnFileDescriptorEventListener(vibratorFd.fileDescriptor, events, this)
     }
 
@@ -180,7 +269,7 @@ object Backend : HandlerThread("Backend"), OnFileDescriptorEventListener {
 
     fun initialize(fd: ParcelFileDescriptor): Backend {
         this.fileDescriptorFd = fd
-        this.hardwareBufferFd = ParcelFileDescriptor.fromFd(nativeRecvFileDescriptor(fd.fd))
+        this.presentBufferFd = ParcelFileDescriptor.fromFd(nativeRecvFileDescriptor(fd.fd))
         this.vibratorFd = ParcelFileDescriptor.fromFd(nativeRecvFileDescriptor(fd.fd))
         this.stub = BackendApi { method, request -> transact(method, request) }
         return this

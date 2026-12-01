@@ -191,8 +191,8 @@ enum BackendMethod {
   NativeLibrary_reloadKeys = 5;
   NativeLibrary_initializeSystem = 6;
   NativeLibrary_run = 7;
-  NativeLibrary_surfaceChanged = 8;
-  NativeLibrary_surfaceDestroyed = 9;
+  Graphics_configureRing = 8;
+  Graphics_teardownRing = 9;
   NativeLibrary_getAppletCaptureBuffer = 10;
   NativeLibrary_getAppletCaptureWidth = 11;
   NativeLibrary_getAppletCaptureHeight = 12;
@@ -219,17 +219,14 @@ enum BackendMethod {
   NativeLibrary_isSlowMode = 33;
   NativeLibrary_checkForUpdate = 34;
   NativeLibrary_isUpdateCheckerEnabled = 35;
-  NativeLibrary_isNightlyBuild = 36;
   NativeLibrary_getBuildVersion = 37;
   NativeLibrary_logDeviceInfo = 38;
   NativeLibrary_submitInlineKeyboardText = 39;
   NativeLibrary_submitInlineKeyboardInput = 40;
-  NativeLibrary_initializeEmptyUserDirectory = 41;
   NativeLibrary_playTimeManagerInit = 42;
   NativeLibrary_playTimeManagerStart = 43;
   NativeLibrary_playTimeManagerStop = 44;
   NativeLibrary_playTimeManagerGetPlayTime = 45;
-  NativeLibrary_playTimeManagerGetCurrentTitleId = 46;
   NativeLibrary_playTimeManagerResetProgramPlayTime = 47;
   NativeLibrary_playTimeManagerSetPlayTime = 48;
   NativeLibrary_getAppletLaunchPath = 49;
@@ -257,7 +254,6 @@ enum BackendMethod {
   NativeLibrary_initMultiplayer = 71;
   NativeLibrary_getAllUsers = 72;
   NativeLibrary_getUserUsername = 73;
-  NativeLibrary_getUserCount = 74;
   NativeLibrary_canCreateUser = 75;
   NativeLibrary_createUser = 76;
   NativeLibrary_updateUserUsername = 77;
@@ -271,10 +267,8 @@ enum BackendMethod {
   NativeLibrary_getFirmwareAvatarImage = 85;
   NativeLibrary_getDefaultAccountBackupJpeg = 86;
   NativeLibrary_syncFileDescriptor = 87;
-  NativeInput_isHandheldOnly = 88;
   NativeInput_onGamePadButtonEvent = 89;
   NativeInput_onGamePadAxisEvent = 90;
-  NativeInput_onGamePadMotionEvent = 91;
   NativeInput_onReadNfcTag = 92;
   NativeInput_onRemoveNfcTag = 93;
   NativeInput_onTouchPressed = 94;
@@ -366,19 +360,14 @@ enum BackendMethod {
   NativeFreedrenoConfig_isFreedrenoEnvSet = 180;
   NativeFreedrenoConfig_clearFreedrenoEnv = 181;
   NativeFreedrenoConfig_clearAllFreedrenoEnv = 182;
-  NativeFreedrenoConfig_getFreedrenoEnvSummary = 183;
-  NativeFreedrenoConfig_setCurrentProgramId = 184;
   NativeFreedrenoConfig_loadPerGameConfig = 185;
   NativeFreedrenoConfig_loadPerGameConfigWithGlobalFallback = 186;
   NativeFreedrenoConfig_savePerGameConfig = 187;
-  NativeFreedrenoConfig_hasPerGameConfig = 188;
-  NativeFreedrenoConfig_deletePerGameConfig = 189;
   NetPlayManager_netPlayGetPublicRooms = 190;
   NetPlayManager_netPlayCreateRoom = 191;
   NetPlayManager_netPlayJoinRoom = 192;
   NetPlayManager_netPlayRoomInfo = 193;
   NetPlayManager_netPlayIsJoined = 194;
-  NetPlayManager_netPlayIsHostedRoom = 195;
   NetPlayManager_netPlaySendMessage = 196;
   NetPlayManager_netPlayKickUser = 197;
   NetPlayManager_netPlayLeaveRoom = 198;
@@ -390,7 +379,6 @@ enum BackendMethod {
   Log_warning = 204;
   Log_info = 205;
   Log_error = 206;
-  Log_critical = 207;
   GameMetadata_getIsValid = 208;
   GameMetadata_getTitle = 209;
   GameMetadata_getProgramId = 210;
@@ -409,7 +397,6 @@ enum BackendMethod {
   NativePostProcessing_append = 223;
   NativePostProcessing_replace = 224;
   NativePostProcessing_remove = 225;
-  NativePostProcessing_move = 226;
   NativePostProcessing_resetValues = 227;
   NativePostProcessing_getValue = 228;
   NativePostProcessing_hasValue = 229;
@@ -426,7 +413,6 @@ enum BackendMethod {
   NativePostProcessing_clearPreset = 240;
   NativePostProcessing_isEnabled = 241;
   NativePostProcessing_setEnabled = 242;
-  NativePostProcessing_getPresetDirectory = 243;
   NativePostProcessing_getShaderDirectory = 244;
   NativeLibrary_refreshThreadPolicies = 245;
   NativeLibrary_getPresentedFps = 246;
@@ -440,7 +426,6 @@ enum BackendMethod {
   NativeLibrary_cheatTakeSnapshot = 254;
   NativeLibrary_cheatCompareSnapshot = 255;
   NativeLibrary_cheatRefine = 256;
-  NativeLibrary_cheatRead = 257;
   NativeLibrary_cheatWrite = 258;
   NativeLibrary_cheatSetFrozen = 259;
   NativeLibrary_cheatClearFrozen = 260;
@@ -459,7 +444,6 @@ enum BackendMethod {
   NativeLibrary_removeLosslessDll = 273;
   NativeConfig_getValueString = 274;
   NativeConfig_setValueString = 275;
-  NativeConfig_getOverlayControlDataFor = 276;
   NativeConfig_setOverlayControlDataFor = 277;
   NativeConfig_isCustomOverlayActive = 278;
   NativeConfig_setCustomOverlayActive = 279;
@@ -468,6 +452,7 @@ enum BackendMethod {
   OnlineRoom_nativeLeave = 282;
   OnlineRoom_nativeState = 283;
   OnlineRoom_nativeSetCheatsBlocked = 284;
+  Graphics_bufferReleased = 285;
 }
 
 enum FrontendMethod {
@@ -496,6 +481,7 @@ enum FrontendMethod {
   OnlineRoom_onNativeState = 22;
   OnlineRoom_onNativeError = 23;
   OnlineRoom_onNativeMembers = 24;
+  Graphics_frameReady = 25;
 }
 
 message NativeLibrary_setAppDirectoryRequest {
@@ -549,16 +535,19 @@ message NativeLibrary_runReply {
   int64 value = 1;
 }
 
-message NativeLibrary_surfaceChangedRequest {
+message Graphics_configureRingRequest {
   int32 width = 1;
   int32 height = 2;
+  int32 format = 3;
+  int32 count = 4;
 }
-message NativeLibrary_surfaceChangedReply {
+message Graphics_configureRingReply {
+  bool value = 1;
 }
 
-message NativeLibrary_surfaceDestroyedRequest {
+message Graphics_teardownRingRequest {
 }
-message NativeLibrary_surfaceDestroyedReply {
+message Graphics_teardownRingReply {
 }
 
 message NativeLibrary_getAppletCaptureBufferRequest {
@@ -713,12 +702,6 @@ message NativeLibrary_isUpdateCheckerEnabledReply {
   bool value = 1;
 }
 
-message NativeLibrary_isNightlyBuildRequest {
-}
-message NativeLibrary_isNightlyBuildReply {
-  bool value = 1;
-}
-
 message NativeLibrary_getBuildVersionRequest {
 }
 message NativeLibrary_getBuildVersionReply {
@@ -742,11 +725,6 @@ message NativeLibrary_submitInlineKeyboardInputRequest {
 message NativeLibrary_submitInlineKeyboardInputReply {
 }
 
-message NativeLibrary_initializeEmptyUserDirectoryRequest {
-}
-message NativeLibrary_initializeEmptyUserDirectoryReply {
-}
-
 message NativeLibrary_playTimeManagerInitRequest {
 }
 message NativeLibrary_playTimeManagerInitReply {
@@ -766,12 +744,6 @@ message NativeLibrary_playTimeManagerGetPlayTimeRequest {
   string programId = 1;
 }
 message NativeLibrary_playTimeManagerGetPlayTimeReply {
-  int64 value = 1;
-}
-
-message NativeLibrary_playTimeManagerGetCurrentTitleIdRequest {
-}
-message NativeLibrary_playTimeManagerGetCurrentTitleIdReply {
   int64 value = 1;
 }
 
@@ -862,13 +834,6 @@ message NativePostProcessing_removeRequest {
   int32 index = 1;
 }
 message NativePostProcessing_removeReply {
-}
-
-message NativePostProcessing_moveRequest {
-  int32 index = 1;
-  int32 delta = 2;
-}
-message NativePostProcessing_moveReply {
 }
 
 message NativePostProcessing_resetValuesRequest {
@@ -973,12 +938,6 @@ message NativePostProcessing_setEnabledRequest {
   bool enabled = 1;
 }
 message NativePostProcessing_setEnabledReply {
-}
-
-message NativePostProcessing_getPresetDirectoryRequest {
-}
-message NativePostProcessing_getPresetDirectoryReply {
-  string value = 1;
 }
 
 message NativePostProcessing_getShaderDirectoryRequest {
@@ -1167,12 +1126,6 @@ message NativeLibrary_getUserUsernameReply {
   string value = 1;
 }
 
-message NativeLibrary_getUserCountRequest {
-}
-message NativeLibrary_getUserCountReply {
-  int64 value = 1;
-}
-
 message NativeLibrary_canCreateUserRequest {
 }
 message NativeLibrary_canCreateUserReply {
@@ -1260,12 +1213,6 @@ message NativeLibrary_syncFileDescriptorRequest {
 message NativeLibrary_syncFileDescriptorReply {
 }
 
-message NativeInput_isHandheldOnlyRequest {
-}
-message NativeInput_isHandheldOnlyReply {
-  bool value = 1;
-}
-
 message NativeInput_onGamePadButtonEventRequest {
   string guid = 1;
   int32 port = 2;
@@ -1282,20 +1229,6 @@ message NativeInput_onGamePadAxisEventRequest {
   float value = 4;
 }
 message NativeInput_onGamePadAxisEventReply {
-}
-
-message NativeInput_onGamePadMotionEventRequest {
-  string guid = 1;
-  int32 port = 2;
-  int64 deltaTimestamp = 3;
-  float xGyro = 4;
-  float yGyro = 5;
-  float zGyro = 6;
-  float xAccel = 7;
-  float yAccel = 8;
-  float zAccel = 9;
-}
-message NativeInput_onGamePadMotionEventReply {
 }
 
 message NativeInput_onReadNfcTagRequest {
@@ -1910,18 +1843,6 @@ message NativeFreedrenoConfig_clearAllFreedrenoEnvRequest {
 message NativeFreedrenoConfig_clearAllFreedrenoEnvReply {
 }
 
-message NativeFreedrenoConfig_getFreedrenoEnvSummaryRequest {
-}
-message NativeFreedrenoConfig_getFreedrenoEnvSummaryReply {
-  string value = 1;
-}
-
-message NativeFreedrenoConfig_setCurrentProgramIdRequest {
-  string programId = 1;
-}
-message NativeFreedrenoConfig_setCurrentProgramIdReply {
-}
-
 message NativeFreedrenoConfig_loadPerGameConfigRequest {
   string programId = 1;
 }
@@ -1940,20 +1861,6 @@ message NativeFreedrenoConfig_savePerGameConfigRequest {
   string programId = 1;
 }
 message NativeFreedrenoConfig_savePerGameConfigReply {
-  bool value = 1;
-}
-
-message NativeFreedrenoConfig_hasPerGameConfigRequest {
-  string programId = 1;
-}
-message NativeFreedrenoConfig_hasPerGameConfigReply {
-  bool value = 1;
-}
-
-message NativeFreedrenoConfig_deletePerGameConfigRequest {
-  string programId = 1;
-}
-message NativeFreedrenoConfig_deletePerGameConfigReply {
   bool value = 1;
 }
 
@@ -1997,12 +1904,6 @@ message NetPlayManager_netPlayRoomInfoReply {
 message NetPlayManager_netPlayIsJoinedRequest {
 }
 message NetPlayManager_netPlayIsJoinedReply {
-  bool value = 1;
-}
-
-message NetPlayManager_netPlayIsHostedRoomRequest {
-}
-message NetPlayManager_netPlayIsHostedRoomReply {
   bool value = 1;
 }
 
@@ -2069,12 +1970,6 @@ message Log_errorRequest {
   string message = 1;
 }
 message Log_errorReply {
-}
-
-message Log_criticalRequest {
-  string message = 1;
-}
-message Log_criticalReply {
 }
 
 message GameMetadata_getIsValidRequest {
@@ -2327,14 +2222,6 @@ message NativeLibrary_cheatRefineReply {
   repeated int64 value = 1;
 }
 
-message NativeLibrary_cheatReadRequest {
-  int64 address = 1;
-  int32 length = 2;
-}
-message NativeLibrary_cheatReadReply {
-  bytes value = 1;
-}
-
 message NativeLibrary_cheatWriteRequest {
   int64 address = 1;
   bytes value = 2;
@@ -2464,13 +2351,6 @@ message NativeConfig_setValueStringReply {
   bool value = 1;
 }
 
-message NativeConfig_getOverlayControlDataForRequest {
-  bool global = 1;
-}
-message NativeConfig_getOverlayControlDataForReply {
-  repeated OverlayControlData value = 1;
-}
-
 message NativeConfig_setOverlayControlDataForRequest {
   repeated OverlayControlData value = 1;
   bool global = 2;
@@ -2537,4 +2417,16 @@ message OnlineRoom_onNativeMembersRequest {
   repeated string value = 1;
 }
 message OnlineRoom_onNativeMembersReply {
+}
+
+message Graphics_bufferReleasedRequest {
+  int32 index = 1;
+}
+message Graphics_bufferReleasedReply {
+}
+
+message Graphics_frameReadyRequest {
+  int32 index = 1;
+}
+message Graphics_frameReadyReply {
 }

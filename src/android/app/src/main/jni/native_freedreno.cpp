@@ -326,29 +326,6 @@ void Binder::NativeFreedrenoConfig_clearAllFreedrenoEnv() {
     return;
 }
 
-void Binder::NativeFreedrenoConfig_getFreedrenoEnvSummary(std::string* ret) {
-    if (!g_config || g_config->env_vars.empty()) {
-        *ret = "";
-        return;
-    }
-
-    std::string summary;
-    for (const auto& [key, value] : g_config->env_vars) {
-        if (!summary.empty()) {
-            summary += ",";
-        }
-        summary += key + "=" + value;
-    }
-
-    *ret = summary;
-    return;
-}
-
-void Binder::NativeFreedrenoConfig_setCurrentProgramId(const std::string& programId) {
-    g_current_program_id = programId;
-    return;
-}
-
 void Binder::NativeFreedrenoConfig_loadPerGameConfig(const std::string& programId, bool* ret) {
     if (!g_config) {
         *ret = false;
@@ -435,39 +412,6 @@ void Binder::NativeFreedrenoConfig_savePerGameConfig(const std::string& programI
         return;
     }
 
-    *ret = false;
-    return;
-}
-
-void Binder::NativeFreedrenoConfig_hasPerGameConfig(const std::string& programId, bool* ret) {
-    if (programId.empty()) {
-        *ret = false;
-        return;
-    }
-
-    std::string config_path = GetPerGameConfigPath(programId);
-    FILE* file = fopen(config_path.c_str(), "r");
-    if (file) {
-        fclose(file);
-        *ret = true;
-        return;
-    }
-    *ret = false;
-    return;
-}
-
-void Binder::NativeFreedrenoConfig_deletePerGameConfig(const std::string& programId, bool* ret) {
-    if (programId.empty()) {
-        *ret = false;
-        return;
-    }
-
-    std::string config_path = GetPerGameConfigPath(programId);
-    if (remove(config_path.c_str()) == 0) {
-        LOG_INFO(Frontend, "[Freedreno] Deleted per-game config for {}", programId);
-        *ret = true;
-        return;
-    }
     *ret = false;
     return;
 }

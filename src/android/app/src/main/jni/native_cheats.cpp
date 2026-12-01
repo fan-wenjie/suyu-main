@@ -247,19 +247,6 @@ void Binder::NativeLibrary_cheatRefine(const std::vector<int64_t>& candidates, i
     return;
 }
 
-void Binder::NativeLibrary_cheatRead(int64_t address, int32_t length,
-                                     std::vector<uint8_t>* ret) {
-    if (length <= 0) {
-        return;
-    }
-    std::vector<u8> buffer(static_cast<std::size_t>(length));
-    if (!EmulationSession::GetInstance().CheatRead(static_cast<u64>(address), buffer)) {
-        return;
-    }
-    ret->assign(buffer.begin(), buffer.end());
-    return;
-}
-
 void Binder::NativeLibrary_cheatWrite(int64_t address, const std::vector<uint8_t>& value,
                                       bool* ret) {
     *ret = EmulationSession::GetInstance().CheatWrite(static_cast<u64>(address), value);

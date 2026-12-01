@@ -8,24 +8,44 @@
 #include <android/native_window_jni.h>
 #include <unistd.h>
 #include <cstdlib>
-#include <sys/syscall.h>
 #include <linux/fcntl.h>
 #include "android_protocol.h"
 
 namespace jni {
 
-    static jobject JNICALL recvHardwareBuffer(JNIEnv *env, jclass clazz, jint fd) {
+    // Allocates one presentation-ring buffer in the frontend process (the app owns gralloc) and
+    // hands the Java HardwareBuffer to Kotlin.
+    static jobject JNICALL allocatePresentBuffer(JNIEnv *env, jclass clazz, jint width, jint height,
+                                                 jint format, jlong usage) {
+        const AHardwareBuffer_Desc desc{
+            .width = static_cast<uint32_t>(width),
+            .height = static_cast<uint32_t>(height),
+            .layers = 1,
+            .format = static_cast<uint32_t>(format),
+            .usage = static_cast<uint64_t>(usage),
+            .stride = 0,
+            .rfu0 = 0,
+            .rfu1 = 0,
+        };
         AHardwareBuffer *hardwareBuffer = nullptr;
-        // The backend closing its end (or a frame that carries no handle) leaves the output null:
-        // report "no buffer" to Kotlin instead of building a Java object from a null buffer, which
-        // crashed inside the JNI call (NewObject on a null class).
-        if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &hardwareBuffer) != 0 ||
-            hardwareBuffer == nullptr) {
+        if (AHardwareBuffer_allocate(&desc, &hardwareBuffer) != 0 || hardwareBuffer == nullptr) {
             return nullptr;
         }
         jobject ret = AHardwareBuffer_toHardwareBuffer(env, hardwareBuffer);
         AHardwareBuffer_release(hardwareBuffer);
         return ret;
+    }
+
+    // Sends a presentation-ring buffer handle to the backend over the frontend -> backend channel.
+    static void JNICALL sendPresentBuffer(JNIEnv *env, jclass clazz, jint fd,
+                                          jobject hardwareBuffer) {
+        if (hardwareBuffer == nullptr) {
+            return;
+        }
+        AHardwareBuffer *buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
+        if (buffer != nullptr) {
+            AHardwareBuffer_sendHandleToUnixSocket(buffer, fd);
+        }
     }
 
     static jint JNICALL recvFileDescriptor(JNIEnv *env, jclass clazz, jint fd) {
@@ -92,21 +112,14 @@ static int createBackend() {
         if (!(flag & FD_CLOEXEC))
             fcntl(fd, F_SETFL, flag | FD_CLOEXEC);
     }
-#if __ANDROID_API__ >= 28
     return fexecve(fd, &argv, environ);
-#else
-    // fexecve() is only exposed by bionic from API 28; issue the execveat(2)
-    // syscall it wraps directly instead, so the backend process can still be
-    // launched on API 26/27 devices.
-    syscall(__NR_execveat, fd, "", &argv, environ, AT_EMPTY_PATH);
-    return -1;
-#endif
 }
 
 extern "C" jint JNI_OnLoad(JavaVM *jvm, void *reserved) {
     static const JNINativeMethod methods[] =
             {
-                    {"nativeRecvHardwareBuffer", "(I)Landroid/hardware/HardwareBuffer;", (void *) &jni::recvHardwareBuffer},
+                    {"nativeAllocatePresentBuffer", "(IIIJ)Landroid/hardware/HardwareBuffer;", (void *) &jni::allocatePresentBuffer},
+                    {"nativeSendPresentBuffer",     "(ILandroid/hardware/HardwareBuffer;)V",     (void *) &jni::sendPresentBuffer},
                     {"nativeRecvFileDescriptor", "(I)I",                                 (void *) &jni::recvFileDescriptor},
                     {"nativeSendFileDescriptor", "(II)V",                                (void *) &jni::sendFileDescriptor},
                     {"nativeRecvMessage",        "(I[I)[B",                              (void *) &jni::recvMessage},

@@ -102,26 +102,6 @@ object NativeFreedrenoConfig {
             Backend.handleException(e)
         }
     }
-
-    @Synchronized
-    fun getFreedrenoEnvSummary(): String {
-        try {
-            return Backend.stub.NativeFreedrenoConfig_getFreedrenoEnvSummary()
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return ""
-        }
-    }
-
-    @Synchronized
-    fun setCurrentProgramId(programId: String) {
-        try {
-            Backend.stub.NativeFreedrenoConfig_setCurrentProgramId(programId)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-        }
-    }
-
     @Synchronized
     fun loadPerGameConfig(programId: String): Boolean {
         try {
@@ -146,26 +126,6 @@ object NativeFreedrenoConfig {
     fun savePerGameConfig(programId: String): Boolean {
         try {
             return Backend.stub.NativeFreedrenoConfig_savePerGameConfig(programId)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return false
-        }
-    }
-
-    @Synchronized
-    fun hasPerGameConfig(programId: String): Boolean {
-        try {
-            return Backend.stub.NativeFreedrenoConfig_hasPerGameConfig(programId)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return false
-        }
-    }
-
-    @Synchronized
-    fun deletePerGameConfig(programId: String): Boolean {
-        try {
-            return Backend.stub.NativeFreedrenoConfig_deletePerGameConfig(programId)
         } catch (e: RemoteException) {
             Backend.handleException(e)
             return false

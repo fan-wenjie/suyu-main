@@ -46,15 +46,6 @@ object Log {
             Backend.handleException(e)
         }
     }
-
-    fun critical(message: String) {
-        try {
-            Backend.stub.Log_critical(message)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-        }
-    }
-
     fun logDeviceInfo() {
         info("Device Manufacturer - ${Build.MANUFACTURER}")
         info("Device Model - ${Build.MODEL}")

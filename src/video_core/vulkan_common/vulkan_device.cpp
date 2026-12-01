@@ -28,6 +28,10 @@
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+
+#ifdef __ANDROID__
+#include <vulkan/vulkan_android.h>
+#endif
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 
@@ -730,6 +734,22 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         RemoveExtensionFeature(extensions.buffer_device_address, features.buffer_device_address,
                                VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     }
+
+#ifdef __ANDROID__
+    // Importing the frontend-owned presentation ring needs Android hardware buffer external
+    // memory support. It is not part of the desktop extension set, so enable it here.
+    if (supported_extensions.contains(
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
+        loaded_extensions.insert(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+        if (supported_extensions.contains(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME)) {
+            loaded_extensions.insert(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        }
+    } else {
+        LOG_WARNING(Render_Vulkan,
+                    "VK_ANDROID_external_memory_android_hardware_buffer is missing: the frontend "
+                    "presentation ring cannot be imported");
+    }
+#endif
 
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 

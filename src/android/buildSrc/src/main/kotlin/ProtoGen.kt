@@ -97,8 +97,8 @@ private object ProtoGen {
 
     private class ProtoModel(
         val messages: LinkedHashMap<String, List<Triple<String, Boolean, String>>>,
-        val backendMethods: List<String>,
-        val frontendMethods: List<String>
+        val backendMethods: List<Pair<String, Int>>,
+        val frontendMethods: List<Pair<String, Int>>
     )
 
     // protoc scalar types accepted by the model; anything else must be a
@@ -135,13 +135,16 @@ private object ProtoGen {
                 Triple(fieldType(field), field.label.name == "LABEL_REPEATED", field.name)
             }
         }
-        val backend = mutableListOf<String>()
-        val frontend = mutableListOf<String>()
+        val backend = mutableListOf<Pair<String, Int>>()
+        val frontend = mutableListOf<Pair<String, Int>>()
         for (enum in file.enumTypeList) {
-            val names = enum.valueList.filter { it.number != 0 }.map { it.name }
+            // Keep the declared numbers: removing methods leaves gaps in the enum, and the C++
+            // dispatch switches on the real enum constants, so the Kotlin client must use the
+            // same numbers rather than a sequential index.
+            val members = enum.valueList.filter { it.number != 0 }.map { it.name to it.number }
             when (enum.name) {
-                "BackendMethod" -> backend.addAll(names)
-                "FrontendMethod" -> frontend.addAll(names)
+                "BackendMethod" -> backend.addAll(members)
+                "FrontendMethod" -> frontend.addAll(members)
             }
         }
         return ProtoModel(messages, backend, frontend)
@@ -669,7 +672,7 @@ private object ProtoGen {
         }
     }
 
-    private fun emitBackendApiKt(methods: List<Method>): String {
+    private fun emitBackendApiKt(methods: List<Method>, ids: Map<String, Int>): String {
         val out = mutableListOf<String>()
         out.add("// SPDX-FileCopyrightText: Copyright 2026 suyu Emulator Project")
         out.add("// SPDX-License-Identifier: GPL-3.0-or-later")
@@ -686,7 +689,7 @@ private object ProtoGen {
         out.add("")
         out.add("    companion object {")
         for ((i, m) in methods.withIndex()) {
-            out.add("        private const val M_${m.name} = ${i + 1}")
+            out.add("        private const val M_${m.name} = ${ids[m.name] ?: (i + 1)}")
         }
         out.add("    }")
         out.add("")
@@ -720,7 +723,7 @@ private object ProtoGen {
         return out.joinToString("\n")
     }
 
-    private fun emitFrontendDispatcherKt(methods: List<Method>): String {
+    private fun emitFrontendDispatcherKt(methods: List<Method>, ids: Map<String, Int>): String {
         val out = mutableListOf<String>()
         out.add("// SPDX-FileCopyrightText: Copyright 2026 suyu Emulator Project")
         out.add("// SPDX-License-Identifier: GPL-3.0-or-later")
@@ -736,7 +739,7 @@ private object ProtoGen {
         out.add("")
         out.add("    companion object {")
         for ((i, m) in methods.withIndex()) {
-            out.add("        private const val M_${m.name} = ${i + 1}")
+            out.add("        private const val M_${m.name} = ${ids[m.name] ?: (i + 1)}")
         }
         out.add("    }")
         out.add("")
@@ -813,8 +816,8 @@ private object ProtoGen {
         require(cppOut != null || ktOut != null) { "at least one output directory is required" }
 
         val model = parseProto(descriptorSets)
-        val backendMethods = buildMethods(model.backendMethods, model.messages)
-        val frontendMethods = buildMethods(model.frontendMethods, model.messages)
+        val backendMethods = buildMethods(model.backendMethods.map { it.first }, model.messages)
+        val frontendMethods = buildMethods(model.frontendMethods.map { it.first }, model.messages)
 
         val parcelables = model.messages
             .filterKeys { it in CONVERTER_TYPES }
@@ -836,9 +839,9 @@ private object ProtoGen {
         }
         if (ktOut != null) {
             ktOut.mkdirs()
-            outputs[File(ktOut, "BackendApi.kt")] = emitBackendApiKt(backendMethods)
+            outputs[File(ktOut, "BackendApi.kt")] = emitBackendApiKt(backendMethods, model.backendMethods.toMap())
             outputs[File(ktOut, "FrontendDispatcher.kt")] = emitFrontendDispatcherKt(
-                frontendMethods
+                frontendMethods, model.frontendMethods.toMap()
             )
         }
 

@@ -387,13 +387,6 @@ void Binder::NativeConfig_setValueString(const std::string& key, const std::stri
     return;
 }
 
-void Binder::NativeConfig_getOverlayControlDataFor(
-    bool global, std::vector<AndroidSettings::OverlayControlData>* ret) {
-    *ret = global ? AndroidSettings::values.overlay_control_data
-                  : AndroidSettings::values.custom_overlay_control_data;
-    return;
-}
-
 void Binder::NativeConfig_setOverlayControlDataFor(
     const std::vector<AndroidSettings::OverlayControlData>& value, bool global) {
     (global ? AndroidSettings::values.overlay_control_data

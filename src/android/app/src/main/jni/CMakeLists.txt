@@ -11,7 +11,7 @@
 set(CMAKE_EXECUTABLE_SUFFIX ".so")
 
 # --- Protobuf (lite runtime) for the IPC schema ---------------------------
-# protobuf is pinned to v21.12 in cpmfile.json â€?the last release before the
+# protobuf is pinned to v21.12 in cpmfile.json éˆ¥?the last release before the
 # abseil dependency was introduced, which keeps the Android cross build small.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -114,8 +114,6 @@ add_executable(libsuyu
 
     emu_window/emu_window.cpp
     emu_window/emu_window.h
-    emu_window/backend_window.cpp
-    emu_window/backend_window.h
     native_types.h
     android_protocol.h
     ipc_transport.h

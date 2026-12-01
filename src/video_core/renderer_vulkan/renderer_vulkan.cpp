@@ -121,6 +121,21 @@ Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dl
     return Device(*instance, physical_device, surface, dld);
 }
 
+namespace {
+
+/// The Android frontend owns the graphics platform layer and hands the backend a presentation
+/// ring instead of a native window; in that mode there is no VkSurfaceKHR at all.
+vk::SurfaceKHR CreateRendererSurface(const vk::Instance& instance,
+                                     Core::Frontend::EmuWindow& window) {
+    const auto window_info = window.GetWindowInfo();
+    if (window_info.render_surface == nullptr) {
+        return vk::SurfaceKHR{};
+    }
+    return CreateSurface(instance, window_info);
+}
+
+} // Anonymous namespace
+
 RendererVulkan::RendererVulkan(Core::Frontend::EmuWindow& emu_window,
                                Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                Tegra::GPU& gpu_,
@@ -140,8 +155,8 @@ try
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
-    // Create surface
-    , surface(CreateSurface(instance, render_window.GetWindowInfo()))
+    // Create surface (empty when the frontend owns the presentation ring)
+    , surface(CreateRendererSurface(instance, render_window))
     , device(CreateDevice(instance, dld, *surface))
     , memory_allocator(device)
     , state_tracker()

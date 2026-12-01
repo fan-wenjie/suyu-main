@@ -81,16 +81,6 @@ object NetPlayManager {
             return false
         }
     }
-
-    fun netPlayIsHostedRoom(): Boolean {
-        try {
-            return Backend.stub.NetPlayManager_netPlayIsHostedRoom()
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return false
-        }
-    }
-
     fun netPlaySendMessage(msg: String) {
         try {
             Backend.stub.NetPlayManager_netPlaySendMessage(msg)

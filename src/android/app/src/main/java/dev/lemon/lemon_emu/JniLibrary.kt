@@ -8,7 +8,15 @@ package dev.lemon.lemon_emu
 import androidx.annotation.Keep
 
 @Keep
-external fun nativeRecvHardwareBuffer(fd: Int): android.hardware.HardwareBuffer?
+external fun nativeAllocatePresentBuffer(
+    width: Int,
+    height: Int,
+    format: Int,
+    usage: Long
+): android.hardware.HardwareBuffer?
+
+@Keep
+external fun nativeSendPresentBuffer(fd: Int, buffer: android.hardware.HardwareBuffer)
 
 @Keep
 external fun nativeRecvFileDescriptor(fd: Int) : Int

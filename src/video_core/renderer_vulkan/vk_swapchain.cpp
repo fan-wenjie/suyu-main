@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -127,6 +128,17 @@ Swapchain::Swapchain(
     , device{device_}
     , scheduler{scheduler_}
 {
+    const bool no_surface = surface_ == nullptr;
+    if (no_surface) {
+        // The frontend owns the graphics platform layer and hands us its buffer ring instead of
+        // an ANativeWindow: render into imported AHardwareBuffers, no VkSwapchainKHR.
+        if (!FetchPresentRingConfig().has_value()) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "No surface and no frontend presentation ring: cannot create a swapchain");
+            std::exit(EXIT_FAILURE);
+        }
+        ring.emplace();
+    }
     Create(surface, width_, height_);
 }
 
@@ -142,6 +154,18 @@ void Swapchain::Create(
     width = width_;
     height = height_;
     surface = surface_;
+
+    if (ring) {
+        const auto config = FetchPresentRingConfig();
+        if (!config || !ring->Create(device, *config)) {
+            LOG_CRITICAL(Render_Vulkan, "Failed to import the frontend presentation ring");
+            std::exit(EXIT_FAILURE);
+        }
+        width = ring->GetWidth();
+        height = ring->GetHeight();
+        extent = ring->GetExtent();
+        return;
+    }
 
     const auto physical_device = device.GetPhysical();
     const auto capabilities{physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface))};
@@ -159,6 +183,10 @@ void Swapchain::Create(
 }
 
 bool Swapchain::AcquireNextImage() {
+    if (ring) {
+        ring->AcquireNextImage();
+        return false;
+    }
     const VkResult result = device.GetLogical().AcquireNextImageKHR(
         *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
         VK_NULL_HANDLE, &image_index);
@@ -215,6 +243,9 @@ bool Swapchain::AcquireNextImage() {
 }
 
 void Swapchain::Present(VkSemaphore render_semaphore) {
+    if (ring) {
+        return;
+    }
     const auto present_queue{device.GetPresentQueue()};
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -247,6 +278,19 @@ void Swapchain::Present(VkSemaphore render_semaphore) {
     if (frame_index >= image_count) {
         frame_index = 0;
     }
+}
+
+void Swapchain::SubmitRingFrame(VkFence submit_fence) {
+    if (ring) {
+        ring->Present(submit_fence);
+    }
+}
+
+bool Swapchain::NeedsRecreation() const {
+    if (ring) {
+        return ring->NeedsRecreation();
+    }
+    return IsSubOptimal() || NeedsPresentModeUpdate();
 }
 
 void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
@@ -361,6 +405,11 @@ void Swapchain::CreateSemaphores() {
 }
 
 void Swapchain::Destroy() {
+    if (ring) {
+        ring->Destroy(device);
+        ring.reset();
+        return;
+    }
     frame_index = 0;
     present_semaphores.clear();
     render_semaphores.clear();

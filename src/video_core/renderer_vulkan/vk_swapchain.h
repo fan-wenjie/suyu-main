@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/vk_present_ring.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Layout {
@@ -30,22 +32,31 @@ public:
         u32 height);
     ~Swapchain();
 
-    /// Creates (or recreates) the swapchain with a given size.
+    /// Creates (or recreates) the swapchain with a given size. `surface` may be null when the
+    /// presentation ring (frontend-owned buffers) is in use.
     void Create(
         VkSurfaceKHR_T* surface,
         u32 width,
         u32 height);
 
-    /// Acquires the next image in the swapchain, waits as needed.
+    /// Acquires the next image, waits as needed. Returns true when the swapchain is outdated.
     bool AcquireNextImage();
 
-    /// Presents the rendered image to the swapchain.
+    /// Presents the rendered image to the swapchain (desktop/Android native window path).
     void Present(VkSemaphore render_semaphore);
 
-    /// Returns true when the swapchain needs to be recreated.
-    bool NeedsRecreation() const {
-        return IsSubOptimal() || NeedsPresentModeUpdate();
+    /// Presentation-ring path: waits for the GPU work of the current image and asks the frontend
+    /// to present it. Does not use a Vulkan swapchain or present queue.
+    void SubmitRingFrame(VkFence submit_fence);
+
+    /// True when the renderer draws into the frontend-owned presentation ring instead of a
+    /// VkSwapchainKHR.
+    bool IsRing() const {
+        return ring.has_value();
     }
+
+    /// Returns true when the swapchain needs to be recreated.
+    bool NeedsRecreation() const;
 
     /// Returns true when the swapchain is outdated.
     bool IsOutDated() const {
@@ -58,11 +69,11 @@ public:
     }
 
     VkExtent2D GetSize() const {
-        return extent;
+        return IsRing() ? ring->GetExtent() : extent;
     }
 
     std::size_t GetImageCount() const {
-        return image_count;
+        return IsRing() ? ring->GetImageCount() : image_count;
     }
 
     std::size_t GetImageIndex() const {
@@ -78,15 +89,15 @@ public:
     }
 
     VkImage CurrentImage() const {
-        return images[image_index];
+        return IsRing() ? ring->CurrentImage() : images[image_index];
     }
 
     VkFormat GetImageViewFormat() const {
-        return image_view_format;
+        return IsRing() ? ring->GetImageFormat() : image_view_format;
     }
 
     VkFormat GetImageFormat() const {
-        return surface_format.format;
+        return IsRing() ? ring->GetImageFormat() : surface_format.format;
     }
 
     VkSemaphore CurrentPresentSemaphore() const {
@@ -98,15 +109,21 @@ public:
     }
 
     u32 GetWidth() const {
-        return width;
+        return IsRing() ? ring->GetWidth() : width;
     }
 
     u32 GetHeight() const {
-        return height;
+        return IsRing() ? ring->GetHeight() : height;
     }
 
     VkExtent2D GetExtent() const {
-        return extent;
+        return IsRing() ? ring->GetExtent() : extent;
+    }
+
+    /// The layout the blit leaves the current image in. Presentation-ring images are not
+    /// swapchain images, so PRESENT_SRC_KHR is not available for them.
+    VkImageLayout GetPresentLayout() const {
+        return IsRing() ? ring->GetPresentLayout() : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     }
 
 private:
@@ -147,6 +164,10 @@ private:
 
     bool is_outdated{};
     bool is_suboptimal{};
+
+    /// Frontend-owned presentation ring; engaged when the renderer draws into app-allocated
+    /// AHardwareBuffers instead of a platform surface.
+    std::optional<PresentRing> ring;
 };
 
 } // namespace Vulkan

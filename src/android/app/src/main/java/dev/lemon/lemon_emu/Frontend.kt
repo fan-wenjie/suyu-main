@@ -108,4 +108,8 @@ class Frontend {
     fun OnlineRoom_onNativeMembers(value: Array<String>) {
         OnlineRoom.onNativeMembers(value)
     }
+
+    fun Graphics_frameReady(index: Int) {
+        Backend.onFrameReady(index)
+    }
 }

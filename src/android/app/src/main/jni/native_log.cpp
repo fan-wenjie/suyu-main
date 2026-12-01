@@ -23,8 +23,3 @@ void Binder::Log_error(const std::string& message) {
     LOG_ERROR(Frontend, "{}", message);
     return;
 }
-
-void Binder::Log_critical(const std::string& message) {
-    LOG_CRITICAL(Frontend, "{}", message);
-    return;
-}

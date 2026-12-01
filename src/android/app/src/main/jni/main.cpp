@@ -9,7 +9,6 @@
 
 #include <android/hardware_buffer.h>
 
-#include "emu_window/backend_window.h"
 #include "android_protocol.h"
 #include "binder.h"
 #include "frontend_client.h"
@@ -17,8 +16,13 @@
 #include "common/logging.h"
 #include "input_common/drivers/android.h"
 
-static int hardwareBufferFd;
+static int presentFd;
 static int vibratorFd;
+
+/// The socket the frontend writes the presentation-ring AHardwareBuffer handles to.
+int GetPresentBufferFd() {
+    return presentFd;
+}
 
 static int socketpair(int fds[2]) {
     return socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
@@ -30,6 +34,16 @@ static int createFileDescriptor(int sendFd, int(*func)(int*) = &socketpair) {
     sendFileDescriptor(sendFd, fds[0]);
     close(fds[0]);
     return fds[1];
+}
+
+// Creates a socketpair and hands the write end to the frontend; the backend keeps the read end.
+// Used for the presentation ring, whose buffer handles flow frontend -> backend.
+static int createReceiveFileDescriptor(int sendFd) {
+    int fds[2];
+    if (socketpair(fds)) return -1;
+    sendFileDescriptor(sendFd, fds[1]);
+    close(fds[1]);
+    return fds[0];
 }
 
 int GetThreadMessageSocket() {
@@ -54,10 +68,6 @@ Common::Input::DriverResult InputCommon::Android::SetVibration(
     return Common::Input::DriverResult::Success;
 }
 
-void BackendWindow::OnImageUpdate(AHardwareBuffer *buffer) {
-    AHardwareBuffer_sendHandleToUnixSocket(buffer, hardwareBufferFd);
-}
-
 // Writes the next file descriptor sent by the frontend over the bootstrap
 // channel into the address the caller provides.
 void Binder::NativeLibrary_syncFileDescriptor(int64_t addr) {
@@ -76,8 +86,8 @@ int main(int argc, char *argv[]) {
         return -1;
     if (fcntl(fileDescriptorFd, F_GETFD) < 0)
         return -2;
-    if ((hardwareBufferFd = createFileDescriptor(fileDescriptorFd)) < 0)
-        return hardwareBufferFd;
+    if ((presentFd = createReceiveFileDescriptor(fileDescriptorFd)) < 0)
+        return presentFd;
     if ((vibratorFd = createFileDescriptor(fileDescriptorFd, &pipe)) < 0)
         return vibratorFd;
     FrontendClient::Instance().NativeLibrary_startMainLooper(&ret);

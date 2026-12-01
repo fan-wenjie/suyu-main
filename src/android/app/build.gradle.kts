@@ -97,7 +97,8 @@ android {
 
     defaultConfig {
         applicationId = "dev.lemon.lemon_emulator"
-        minSdk = 24
+        // Every flavor sets at least 29 (legacy); 29 is the real floor for the whole app.
+        minSdk = 29
         targetSdk = 36
         versionName = getGitVersion()
         versionCode = autoVersion

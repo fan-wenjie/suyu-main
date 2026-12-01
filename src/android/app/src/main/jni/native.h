@@ -24,8 +24,10 @@
 #include "core/perf_stats.h"
 #include "core/savestate.h"
 #include "frontend_common/content_manager.h"
+#include <android/hardware_buffer.h>
+
 #include "emu_window/emu_window.h"
-#include "emu_window/backend_window.h"
+#include "video_core/renderer_vulkan/vk_present_ring.h"
 #include "video_core/gpu.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -43,7 +45,12 @@ public:
     const EmuWindow_Android& Window() const;
     EmuWindow_Android& Window();
     ANativeWindow* NativeWindow() const;
-    void SetBackendWindow(int width, int height);
+    /// Installs the frontend-owned presentation ring (AHardwareBuffer handles received over IPC).
+    void SetPresentRing(int width, int height, std::vector<AHardwareBuffer*> buffers);
+    /// Drops the presentation ring (surface destroyed / emulation stopped).
+    void ClearPresentRing();
+    /// The ring the renderer should import, or nullopt when there is none.
+    std::optional<Vulkan::PresentRingConfig> GetPresentRingConfig() const;
     void SurfaceChanged();
 
     void InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& custom_driver_dir,
@@ -141,7 +148,10 @@ private:
 private:
     // Window management
     std::unique_ptr<EmuWindow_Android> m_window;
-    std::unique_ptr<BackendWindow> m_backend_window;
+    int m_present_width{};
+    int m_present_height{};
+    u32 m_present_generation{};
+    std::vector<AHardwareBuffer*> m_present_buffers;
     ANativeWindow* m_native_window{};
 
     // Core emulation

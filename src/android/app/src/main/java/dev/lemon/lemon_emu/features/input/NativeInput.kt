@@ -45,15 +45,6 @@ object NativeInput {
      * Returns true if pro controller isn't available and handheld is.
      * Intended to check where the input overlay should direct its inputs.
      */
-    fun isHandheldOnly(): Boolean {
-        try {
-            return Backend.stub.NativeInput_isHandheldOnly()
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return false
-        }
-    }
-
     /**
      * Handles button press events for a gamepad.
      * @param guid 32 character hexadecimal string consisting of the controller's PID+VID.
@@ -96,24 +87,6 @@ object NativeInput {
      * @param yAccel The value of the y-axis for the accelerometer.
      * @param zAccel The value of the z-axis for the accelerometer.
      */
-    fun onGamePadMotionEvent(
-        guid: String,
-        port: Int,
-        deltaTimestamp: Long,
-        xGyro: Float,
-        yGyro: Float,
-        zGyro: Float,
-        xAccel: Float,
-        yAccel: Float,
-        zAccel: Float
-    ) {
-        try {
-            Backend.stub.NativeInput_onGamePadMotionEvent(guid, port, deltaTimestamp, xGyro, yGyro, zGyro, xAccel, yAccel, zAccel)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-        }
-    }
-
     /**
      * Signals and load a nfc tag
      * @param data Byte array containing all the data from a nfc tag.

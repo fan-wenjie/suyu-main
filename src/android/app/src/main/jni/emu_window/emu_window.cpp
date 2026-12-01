@@ -42,6 +42,16 @@ void EmuWindow_Android::OnSurfaceChanged(ANativeWindow* surface) {
     UpdateFrameRateHint();
 }
 
+void EmuWindow_Android::SetFramebufferSize(int width, int height) {
+    m_window_width = static_cast<float>(width);
+    m_window_height = static_cast<float>(height);
+    window_info.render_surface = nullptr;
+    if (width > 0 && height > 0) {
+        UpdateCurrentFramebufferLayout(static_cast<u32>(width), static_cast<u32>(height));
+    }
+    UpdateFrameRateHint();
+}
+
 void EmuWindow_Android::OnTouchPressed(int id, float x, float y) {
     EmulationSession::GetInstance().GetInputSubsystem().GetTouchScreen()->TouchPressed(x, y, id);
 }

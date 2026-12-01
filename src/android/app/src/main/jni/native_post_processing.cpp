@@ -154,13 +154,6 @@ void Binder::NativePostProcessing_remove(int32_t index) {
     return;
 }
 
-void Binder::NativePostProcessing_move(int32_t index, int32_t delta) {
-#ifdef HAS_RESHADE
-    VideoCore::FxChain::Instance().Move(static_cast<size_t>(index), delta);
-#endif
-    return;
-}
-
 void Binder::NativePostProcessing_resetValues(int32_t index) {
 #ifdef HAS_RESHADE
     VideoCore::FxChain::Instance().ResetValues(static_cast<size_t>(index));
@@ -322,13 +315,6 @@ void Binder::NativePostProcessing_setEnabled(bool enabled) {
 #ifdef HAS_RESHADE
     BeginFxEdit();
     Settings::values.post_shader_enabled.SetValue(enabled);
-#endif
-    return;
-}
-
-void Binder::NativePostProcessing_getPresetDirectory(std::string* ret) {
-#ifdef HAS_RESHADE
-    *ret = VideoCore::GetFxPresetDirectory().string();
 #endif
     return;
 }

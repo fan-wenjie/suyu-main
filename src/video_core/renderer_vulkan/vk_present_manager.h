@@ -80,6 +80,9 @@ private:
 
     void RecreateSwapchain(Frame* frame);
 
+    /// Presents a frame through the frontend-owned presentation ring.
+    void CopyToSwapchainRing(Frame* frame);
+
     void SetImageCount();
 
 private:

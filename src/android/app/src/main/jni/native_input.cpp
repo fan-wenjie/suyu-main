@@ -185,11 +185,6 @@ void ConnectController(size_t player_index, bool connected) {
     }
 }
 
-void Binder::NativeInput_isHandheldOnly(bool* ret) {
-    *ret = IsHandheldOnly();
-    return;
-}
-
 void Binder::NativeInput_onGamePadButtonEvent(const std::string& guid, int32_t port, int32_t buttonId, int32_t action) {
     if (EmulationSession::GetInstance().IsRunning()) {
         EmulationSession::GetInstance().GetInputSubsystem().GetAndroid()->SetButtonState(guid, port, buttonId, action);
@@ -200,15 +195,6 @@ void Binder::NativeInput_onGamePadButtonEvent(const std::string& guid, int32_t p
 void Binder::NativeInput_onGamePadAxisEvent(const std::string& guid, int32_t port, int32_t axis, float value) {
     if (EmulationSession::GetInstance().IsRunning()) {
         EmulationSession::GetInstance().GetInputSubsystem().GetAndroid()->SetAxisPosition(guid, port, axis, value);
-    }
-    return;
-}
-
-void Binder::NativeInput_onGamePadMotionEvent(const std::string& guid, int32_t port, int64_t deltaTimestamp, float xGyro, float yGyro, float zGyro, float xAccel, float yAccel, float zAccel) {
-    if (EmulationSession::GetInstance().IsRunning()) {
-        EmulationSession::GetInstance().GetInputSubsystem().GetAndroid()->SetMotionState(
-                guid, port, deltaTimestamp, xGyro, yGyro,
-                zGyro, xAccel, yAccel, zAccel);
     }
     return;
 }

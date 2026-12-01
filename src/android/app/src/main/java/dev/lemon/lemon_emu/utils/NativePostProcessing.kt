@@ -63,15 +63,6 @@ object NativePostProcessing {
             Backend.handleException(e)
         }
     }
-
-    fun move(index: Int, delta: Int) {
-        try {
-            Backend.stub.NativePostProcessing_move(index, delta)
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-        }
-    }
-
     fun resetValues(index: Int) {
         try {
             Backend.stub.NativePostProcessing_resetValues(index)
@@ -208,16 +199,6 @@ object NativePostProcessing {
             Backend.handleException(e)
         }
     }
-
-    fun getPresetDirectory(): String {
-        try {
-            return Backend.stub.NativePostProcessing_getPresetDirectory()
-        } catch (e: RemoteException) {
-            Backend.handleException(e)
-            return ""
-        }
-    }
-
     fun persist() {
         val perGame = NativeConfig.isPerGameConfigLoaded()
         store()

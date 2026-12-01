@@ -41,6 +41,9 @@ public:
     ~EmuWindow_Android() = default;
 
     void OnSurfaceChanged(ANativeWindow* surface);
+    /// Presentation-ring mode: the frontend owns the window, the backend only renders into the
+    /// ring it provides, so there is no ANativeWindow here.
+    void SetFramebufferSize(int width, int height);
     void OnFrameDisplayed() override;
 
     void OnTouchPressed(int id, float x, float y);
