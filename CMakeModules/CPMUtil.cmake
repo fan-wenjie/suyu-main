@@ -186,8 +186,18 @@ function(cpm_download url file)
         unset(args)
     endif()
 
+    set(cpm_download_urls "${url}")
+    # LOCAL-ONLY: retry via gh-proxy mirror when the original host is unreachable
+    string(REPLACE "https://" "https://gh-proxy.com/https/" cpm_download_mirror_url "${url}")
+    if (NOT cpm_download_mirror_url STREQUAL url)
+        list(APPEND cpm_download_urls "${cpm_download_mirror_url}")
+    endif()
+
     foreach(i RANGE 5)
-        file(DOWNLOAD ${url} ${file}
+        list(GET cpm_download_urls 0 cpm_try_url)
+        list(REMOVE_AT cpm_download_urls 0)
+        list(APPEND cpm_download_urls "${cpm_try_url}")
+        file(DOWNLOAD ${cpm_try_url} ${file}
             ${args}
             STATUS ret)
 
@@ -1054,6 +1064,13 @@ function(AddCIPackage)
             STATUS sha512sum_status)
         list(GET sha512sum_status 0 sha512sum_error)
 
+        if(sha512sum_error)
+            # LOCAL-ONLY: direct GitHub access is flaky on this machine; retry via gh-proxy mirror
+            string(REPLACE "https://" "https://gh-proxy.com/https/" sha512sum_mirror_url "${sha512sum_url}")
+            file(DOWNLOAD "${sha512sum_mirror_url}" "${sha512sum_file}"
+                STATUS sha512sum_status)
+            list(GET sha512sum_status 0 sha512sum_error)
+        endif()
         if(sha512sum_error)
             # Offline fallback: when the artifact was previously populated in
             # the CPM cache, the checksum is never re-verified (it only guards
