@@ -35,7 +35,7 @@ class ServiceContext;
 } // namespace Service::KernelHelpers
 
 namespace Service::Nvidia::NvCore {
-class NvMap;
+class NvMapBackend;
 } // namespace Service::Nvidia::NvCore
 
 namespace Service::android {
@@ -48,7 +48,7 @@ class BufferQueueProducer final : public IBinder {
 public:
     explicit BufferQueueProducer(Service::KernelHelpers::ServiceContext& service_context_,
                                  std::shared_ptr<BufferQueueCore> buffer_queue_core_,
-                                 Service::Nvidia::NvCore::NvMap& nvmap_);
+                                 Service::Nvidia::NvCore::NvMapBackend& nvmap_);
     ~BufferQueueProducer() override;
 
     void Transact(u32 code, std::span<const u8> parcel_data, std::span<u8> parcel_reply,
@@ -89,7 +89,7 @@ private:
     s32 next_callback_ticket{};
     s32 current_callback_ticket{};
     std::condition_variable_any callback_condition;
-    Service::Nvidia::NvCore::NvMap& nvmap;
+    Service::Nvidia::NvCore::NvMapBackend& nvmap;
 };
 
 } // namespace Service::android

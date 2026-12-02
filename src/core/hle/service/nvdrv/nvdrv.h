@@ -47,6 +47,8 @@ namespace Service::Nvidia {
 
 namespace NvCore {
 class Container;
+class NvMapBackend;
+class RemoteNvMap;
 class SyncpointManager;
 } // namespace NvCore
 
@@ -126,6 +128,13 @@ public:
     /// Host1x, and therefore no Container, exactly like the GPU side of the split.
     NvCore::Container& GetContainer();
 
+    /// Returns the nvmap handle table nvnflinger's BufferQueueProducer/GraphicBuffer operate on.
+    ///
+    /// Single-process mode returns the Container's real NvMap. Remote mode returns a host-side
+    /// shadow: the real table is in suyu_gfx, and the guest-visible nvmap ioctls are already
+    /// forwarded by Ioctl1(). Never returns nullptr.
+    [[nodiscard]] NvCore::NvMapBackend& GetNvMapBackend();
+
 private:
     friend class EventInterface;
 
@@ -192,6 +201,10 @@ private:
 
     /// Manages syncpoints and the nvmap table on the host. Null in remote mode.
     std::unique_ptr<NvCore::Container> container;
+
+    /// Host-side shadow of the frontend nvmap table used by nvnflinger. Non-null only in remote
+    /// mode; single-process nvnflinger uses container->GetNvMapFile() instead.
+    std::unique_ptr<NvCore::RemoteNvMap> remote_nvmap;
 
     /// Non-null only when this Module forwards ioctls to the gfx process.
     VideoCore::RemoteGpuBackend* remote{};

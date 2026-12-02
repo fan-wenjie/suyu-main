@@ -388,14 +388,24 @@ bool NvdrvServer::HandleFrame(const GfxIpc::FrameHeader& header,
     Ioctl command{};
     command.raw = request->command;
 
-    NvResult result = NvResult::NotSupported;
+    // The in-process devices answer every unknown (group, command, method) combination with
+    // NvResult::NotImplemented (0x1); NotSupported (0x2) has the different meaning "the device
+    // exists but does not support this operation". The guest driver distinguishes the two, so the
+    // fallback below matches the in-process devices instead of inventing its own code.
+    NvResult result = NvResult::NotImplemented;
     const auto kind = GfxIpc::Nvdrv::DecodeDeviceKind(request->fd_token);
     if (GfxIpc::Nvdrv::IsValidDeviceToken(request->fd_token)) {
         switch (kind) {
         case GfxIpc::Nvdrv::DeviceKind::CtrlGpu:
-            result = HandleNvhostCtrlGpu(request->fd_token, command, request->input,
-                                         std::span<u8>{output}, std::span<u8>{inline_output},
-                                         header.method == GfxIpc::Nvdrv::kMethodIoctl3);
+            // nvhost_ctrl_gpu::Ioctl2() is a plain "Unimplemented ioctl" in-process, so Ioctl2
+            // must never be dispatched through the Ioctl1 table.
+            if (header.method == GfxIpc::Nvdrv::kMethodIoctl2) {
+                result = NvResult::NotImplemented;
+            } else {
+                result = HandleNvhostCtrlGpu(request->fd_token, command, request->input,
+                                             std::span<u8>{output}, std::span<u8>{inline_output},
+                                             header.method == GfxIpc::Nvdrv::kMethodIoctl3);
+            }
             break;
         case GfxIpc::Nvdrv::DeviceKind::Gpu:
             result = HandleNvhostGpu(request->fd_token, command, request->input,
@@ -403,6 +413,7 @@ bool NvdrvServer::HandleFrame(const GfxIpc::FrameHeader& header,
             break;
         case GfxIpc::Nvdrv::DeviceKind::AsGpu:
             // nvhost-as-gpu is Ioctl1-only except for GetVaRegions, which also has an Ioctl3 form.
+            // Ioctl2 stays NotImplemented, exactly like nvhost_as_gpu::Ioctl2().
             if (header.method == GfxIpc::Nvdrv::kMethodIoctl1 ||
                 header.method == GfxIpc::Nvdrv::kMethodIoctl3) {
                 result = HandleNvhostAsGpu(request->fd_token, command, request->input,
@@ -411,22 +422,27 @@ bool NvdrvServer::HandleFrame(const GfxIpc::FrameHeader& header,
             }
             break;
         case GfxIpc::Nvdrv::DeviceKind::Ctrl:
-            // nvhost_ctrl only exposes group 0 commands through Ioctl1 in this tree.
-            if (header.method == GfxIpc::Nvdrv::kMethodIoctl1) {
-                result = HandleNvhostCtrl(command, request->input, std::span<u8>{output},
-                                          header.method);
-            }
+            // HandleNvhostCtrl() rejects Ioctl2/3 with NotImplemented, like nvhost_ctrl.
+            result = HandleNvhostCtrl(command, request->input, std::span<u8>{output},
+                                      header.method);
             break;
         case GfxIpc::Nvdrv::DeviceKind::NvMap:
             // nvmap is Ioctl1-only in this tree; Ioctl2/3 return NotImplemented, like the device.
             if (header.method == GfxIpc::Nvdrv::kMethodIoctl1) {
-                result = HandleNvmap(request->command, request->input, std::span<u8>{output});
+                result = HandleNvmap(command, request->input, std::span<u8>{output});
             } else {
                 result = NvResult::NotImplemented;
             }
             break;
+        case GfxIpc::Nvdrv::DeviceKind::Disp:
+            // nvdisp_disp0 has no ioctl implementations in-process either (only Composite), so
+            // every command is NotImplemented there. Report the same code instead of NotSupported.
+            result = UnsupportedCommand(static_cast<u32>(kind), request->command,
+                                        "nvdisp_disp0 does not implement any ioctl",
+                                        NvResult::NotImplemented);
+            break;
         default:
-            // NVDEC/VIC/display are not implemented yet. The specific reason is logged once per
+            // NVDEC/VIC/NVJPG are not implemented yet. The specific reason is logged once per
             // command; the guest sees NotSupported rather than a fabricated success.
             result = UnsupportedCommand(
                 static_cast<u32>(kind), request->command,
@@ -435,6 +451,23 @@ bool NvdrvServer::HandleFrame(const GfxIpc::FrameHeader& header,
             break;
         }
     }
+
+    // The frontend half of the D3 trace: one INFO line per forwarded ioctl, with the same prefix
+    // and the same field order as RemoteGpuBackend::ExchangeIoctl(), so one grep matches both
+    // processes. `kind=` names the device node the token decodes to, which the backend side
+    // cannot express from the fd alone.
+    // This sits after the dispatch and before SendResponse(), so every path that produces a
+    // `result` above - including the UnsupportedCommand() early exits - logs exactly one line.
+    const u32 group_value = static_cast<u32>(command.group);
+    const char group_char =
+        (group_value >= 0x20 && group_value < 0x7F) ? static_cast<char>(group_value) : '?';
+    const u32 cmd_value = static_cast<u32>(command.cmd);
+    LOG_INFO(Service_NVDRV,
+             "ioctl-trace: method={} kind={} token=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+             "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+             header.method, static_cast<u32>(kind), request->fd_token, command.raw, group_value,
+             group_char, cmd_value, request->input.size(),
+             output.size() + inline_output.size(), static_cast<u32>(result));
 
     return SendResponse(header.method, result, std::span<const u8>{output},
                         std::span<const u8>{inline_output});
@@ -449,7 +482,9 @@ NvResult NvdrvServer::HandleNvhostCtrlGpu(u32 token, Ioctl command, std::span<co
                                           bool is_ioctl3) {
     const u32 group = command.group;
     if (group != 'G') {
-        return NvResult::NotSupported;
+        // nvhost_ctrl_gpu::Ioctl1()/Ioctl3() fall through to "Unimplemented ioctl" for every other
+        // group, which returns NotImplemented.
+        return NvResult::NotImplemented;
     }
 
     DeviceState& state = StateFor(token);
@@ -479,7 +514,7 @@ NvResult NvdrvServer::HandleNvhostCtrlGpu(u32 token, Ioctl command, std::span<co
             // Same answer as the in-process device: the correlation-info query is not emulated.
             return NvResult::NotImplemented;
         default:
-            return NvResult::NotSupported;
+            return NvResult::NotImplemented;
         }
     }
 
@@ -555,6 +590,9 @@ NvResult NvdrvServer::HandleNvhostCtrlGpu(u32 token, Ioctl command, std::span<co
     }
     case 0x4: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::ZbcQueryTable>(input);
+        // WrapFixed() echoes the fixed parameter block to the output buffer even when the handler
+        // rejects the request, so write it before the validation that can return early.
+        GfxIpc::Nvdrv::WriteFixed(output, params);
         if (params.type > 2u) {
             LOG_ERROR(Service_NVDRV, "ZBCQueryTable: invalid type {:#X}", params.type);
             return NvResult::BadParameter;
@@ -633,7 +671,7 @@ NvResult NvdrvServer::HandleNvhostCtrlGpu(u32 token, Ioctl command, std::span<co
         return NvResult::Success;
     }
     default:
-        return NvResult::NotSupported;
+        return NvResult::NotImplemented;
     }
 }
 
@@ -645,7 +683,15 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
                                       std::span<const u8> inline_input, std::span<u8> output,
                                       s32 method) {
     if (method == GfxIpc::Nvdrv::kMethodIoctl3) {
-        return NvResult::NotSupported;
+        // nvhost_gpu::Ioctl3() is a plain "Unimplemented ioctl" in-process.
+        return NvResult::NotImplemented;
+    }
+    if (method == GfxIpc::Nvdrv::kMethodIoctl2 &&
+        !(command.group == GfxIpc::Nvdrv::kNvhostGpuGroup &&
+          command.cmd == GfxIpc::Nvdrv::kNvhostGpuCmdSubmitGpfifo)) {
+        // nvhost_gpu::Ioctl2() only accepts group 'H' cmd 0x1b (inline command list headers).
+        // Every other command sent through Ioctl2 falls through to "Unimplemented ioctl".
+        return NvResult::NotImplemented;
     }
 
     DeviceState& state = StateFor(token);
@@ -660,7 +706,7 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
             return NvResult::Success;
         }
         default:
-            return NvResult::NotSupported;
+            return NvResult::NotImplemented;
         }
     }
 
@@ -685,6 +731,9 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
                             params.class_num);
                 params.flags = 0;
             }
+            // WrapFixed() echoes the fixed parameter block to the output buffer even when the
+            // handler fails; AllocateObjectContext() has two failure returns below.
+            GfxIpc::Nvdrv::WriteFixed(output, params);
             const s32 index = ObjectContextIndex(params.class_num);
             if (index < 0) {
                 LOG_ERROR(Service_NVDRV, "Invalid class number for object context: {:#X}",
@@ -699,7 +748,6 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
                 return NvResult::AlreadyAllocated;
             }
             allocated = true;
-            GfxIpc::Nvdrv::WriteFixed(output, params);
             return NvResult::Success;
         }
         case 0xb: {
@@ -718,6 +766,7 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
         case 0xd: {
             const auto params =
                 GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::ChannelSetPriority>(input);
+            GfxIpc::Nvdrv::WriteFixed(output, params);
             switch (params.priority) {
             case 0x32:
                 state.channel_timeslice = 1300;
@@ -732,16 +781,15 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
                 return NvResult::BadParameter;
             }
             state.channel_priority = params.priority;
-            GfxIpc::Nvdrv::WriteFixed(output, params);
             return NvResult::Success;
         }
         case 0x1d: {
             const auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::SetTimeslice>(input);
+            GfxIpc::Nvdrv::WriteFixed(output, params);
             if (params.timeslice < 1000u || params.timeslice > 5000u) {
                 return NvResult::BadParameter;
             }
             state.channel_timeslice = params.timeslice;
-            GfxIpc::Nvdrv::WriteFixed(output, params);
             return NvResult::Success;
         }
         case GfxIpc::Nvdrv::kNvhostGpuCmdAllocGpfifoEx:
@@ -750,13 +798,13 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
         case GfxIpc::Nvdrv::kNvhostGpuCmdSubmitGpfifoInline:
             // Group 'H' cmd 0x8 is Ioctl1 only and carries the headers in the variable part.
             if (method != GfxIpc::Nvdrv::kMethodIoctl1) {
-                return NvResult::NotSupported;
+                return NvResult::NotImplemented;
             }
             return HandleSubmitGpfifo(token, command, input, std::span<const u8>{}, output);
         case GfxIpc::Nvdrv::kNvhostGpuCmdSubmitGpfifo:
             return HandleSubmitGpfifo(token, command, input, inline_input, output);
         default:
-            return NvResult::NotSupported;
+            return NvResult::NotImplemented;
         }
     }
 
@@ -775,11 +823,11 @@ NvResult NvdrvServer::HandleNvhostGpu(u32 token, Ioctl command, std::span<const 
             return NvResult::Success;
         }
         default:
-            return NvResult::NotSupported;
+            return NvResult::NotImplemented;
         }
     }
 
-    return NvResult::NotSupported;
+    return NvResult::NotImplemented;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -790,7 +838,13 @@ NvResult NvdrvServer::HandleNvhostAsGpu(u32 token, Ioctl command, std::span<cons
                                         std::span<u8> output, std::span<u8> inline_output,
                                         s32 method) {
     if (command.group != GfxIpc::Nvdrv::kNvhostAsGpuGroup) {
-        return NvResult::NotSupported;
+        return NvResult::NotImplemented;
+    }
+    if (method == GfxIpc::Nvdrv::kMethodIoctl3 &&
+        command.cmd != GfxIpc::Nvdrv::kNvhostAsGpuCmdGetVaRegions) {
+        // nvhost_as_gpu::Ioctl3() only implements GetVaRegions; every other Ioctl3 command falls
+        // through to "Unimplemented ioctl".
+        return NvResult::NotImplemented;
     }
     if (Gpu() == nullptr) {
         static std::atomic_bool reported{false};
@@ -861,13 +915,25 @@ NvResult NvdrvServer::HandleNvhostAsGpu(u32 token, Ioctl command, std::span<cons
         GfxIpc::Nvdrv::WriteFixed(output, params);
         return NvResult::Success;
     }
-    case GfxIpc::Nvdrv::kNvhostAsGpuCmdRemap:
-        return Remap(as, input);
+    case GfxIpc::Nvdrv::kNvhostAsGpuCmdRemap: {
+        const NvResult result = Remap(as, input);
+        // WrapVariable() echoes the variable-length entries to the output buffer after the handler
+        // runs, regardless of its result. Remap is the only variable-only command in this table.
+        const std::size_t entry_size = sizeof(GfxIpc::Nvdrv::AsGpuRemapEntry);
+        const std::size_t entries = input.size() / entry_size;
+        const std::size_t echoed = (std::min)(output.size(), entries * entry_size);
+        if (echoed != 0) {
+            std::memcpy(output.data(), input.data(), echoed);
+        }
+        return result;
+    }
     default:
-        return UnsupportedCommand(
+        (void)UnsupportedCommand(
             static_cast<u32>(GfxIpc::Nvdrv::DeviceKind::AsGpu), command.raw,
             "nvhost-as-gpu command is not part of the B3 batch (see "
             "docs/p5-ioctl-bridge-status.md)");
+        // The in-process nvhost_as_gpu falls through to "Unimplemented ioctl" -> NotImplemented.
+        return NvResult::NotImplemented;
     }
 }
 
@@ -1273,6 +1339,7 @@ NvResult NvdrvServer::BindChannel(AsGpuState& as, GfxIpc::Nvdrv::BindChannel& pa
               static_cast<u32>(params.fd));
 
     if (params.fd < 0) {
+        LOG_INFO(Service_NVDRV, "nvdrv-detail: BindChannel: negative gpu fd {}", params.fd);
         return NvResult::BadValue;
     }
 
@@ -1286,6 +1353,10 @@ NvResult NvdrvServer::BindChannel(AsGpuState& as, GfxIpc::Nvdrv::BindChannel& pa
     {
         std::scoped_lock lk{as.mutex};
         if (!as.initialised || !as.gmmu) {
+            LOG_INFO(Service_NVDRV,
+                     "nvdrv-detail: BindChannel: address space is not initialised (gpu token "
+                     "0x{:X})",
+                     gpu_token);
             return NvResult::BadValue;
         }
     }
@@ -1332,9 +1403,13 @@ void NvdrvServer::GetVaRegionsImpl(AsGpuState& as, GfxIpc::Nvdrv::AsGpuGetVaRegi
 NvResult NvdrvServer::HandleAllocGpfifo(u32 token, std::span<const u8> input,
                                         std::span<u8> output) {
     auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::GpuAllocGpfifoEx>(input);
+    // WrapFixed() echoes the fixed block even on the failure returns below; the success paths
+    // overwrite it with the reported fence.
+    GfxIpc::Nvdrv::WriteFixed(output, params);
 
     VideoCore::GpuBackend* const gpu = Gpu();
     if (gpu == nullptr) {
+        LOG_INFO(Service_NVDRV, "nvdrv-detail: AllocGPFIFO: no GPU yet (token 0x{:X})", token);
         return NvResult::NotInitialized;
     }
 
@@ -1342,21 +1417,30 @@ NvResult NvdrvServer::HandleAllocGpfifo(u32 token, std::span<const u8> input,
     std::scoped_lock lk{device.mutex};
 
     if (device.channel == nullptr) {
+        LOG_INFO(Service_NVDRV, "nvdrv-detail: AllocGPFIFO: no channel for token 0x{:X}", token);
         return NvResult::InvalidState;
     }
     if (device.channel->initialized) {
         LOG_DEBUG(Service_NVDRV, "(remote) AllocGPFIFO: channel already initialised");
+        LOG_INFO(Service_NVDRV,
+                 "nvdrv-detail: AllocGPFIFO: token 0x{:X} is already allocated", token);
         return NvResult::AlreadyAllocated;
     }
 
     EnsureChannelSyncpoint(device);
     if (!device.syncpoint_allocated) {
+        LOG_INFO(Service_NVDRV,
+                 "nvdrv-detail: AllocGPFIFO: no free syncpoint for token 0x{:X}", token);
         return NvResult::InsufficientMemory;
     }
 
     // Match nvhost_gpu::AllocGPFIFOEx: without a bound address space the channel stays deferred
     // and only the fence is reported.
     if (device.channel->memory_manager == nullptr) {
+        LOG_INFO(Service_NVDRV,
+                 "nvdrv-detail: AllocGPFIFO: no address space bound for token 0x{:X}; reporting "
+                 "the fence only",
+                 token);
         params.fence_out = GfxIpc::Nvdrv::NvFenceWire{
             static_cast<s32>(device.syncpoint), syncpoints_.Current(device.syncpoint)};
         GfxIpc::Nvdrv::WriteFixed(output, params);
@@ -1386,6 +1470,9 @@ NvResult NvdrvServer::HandleSubmitGpfifo(u32 token, Ioctl command, std::span<con
                                          std::span<const u8> inline_input,
                                          std::span<u8> output) {
     auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::GpuSubmitGpfifo>(input);
+    // WrapFixedVariable() echoes the fixed block even on the failure returns below; the success
+    // path overwrites it with the reported fence and flags.
+    GfxIpc::Nvdrv::WriteFixed(output, params);
 
     if (Gpu() == nullptr) {
         return NvResult::NotInitialized;
@@ -1567,17 +1654,24 @@ bool NvdrvServer::IsFenceSignalled(NvFence fence) const {
 NvResult NvdrvServer::HandleNvhostCtrl(Ioctl command, std::span<const u8> input,
                                        std::span<u8> output, s32 method) {
     if (command.group != GfxIpc::Nvdrv::kNvhostCtrlGroup) {
-        return NvResult::NotSupported;
+        return NvResult::NotImplemented;
     }
     if (method != GfxIpc::Nvdrv::kMethodIoctl1) {
-        return NvResult::NotSupported;
+        // nvhost_ctrl::Ioctl2()/Ioctl3() are plain "Unimplemented ioctl" in-process.
+        return NvResult::NotImplemented;
     }
 
     switch (command.cmd) {
-    case 0x1b:
-        // Production mode always reports the variable as missing; the in-process device does the
-        // same, so no output buffer is touched.
+    case 0x1b: {
+        // Production mode always reports the variable as missing. The in-process device still
+        // echoes the fixed IocGetConfigParams block through WrapFixed(), so mirror that here: the
+        // guest may reuse the buffer it passed in.
+        const std::size_t echoed = (std::min)(output.size(), input.size());
+        if (echoed != 0) {
+            std::memcpy(output.data(), input.data(), echoed);
+        }
         return NvResult::ConfigVarNotFound;
+    }
     case GfxIpc::Nvdrv::kNvhostCtrlCmdEventRegister: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::CtrlEventRegister>(input);
         const NvResult result = EventRegister(params.user_event_id);
@@ -1612,7 +1706,7 @@ NvResult NvdrvServer::HandleNvhostCtrl(Ioctl command, std::span<const u8> input,
         return result;
     }
     default:
-        return NvResult::NotSupported;
+        return NvResult::NotImplemented;
     }
 }
 
@@ -1841,13 +1935,22 @@ void NvdrvServer::SignalThreadMain() {
 // nvmap (B2 table + the SMMU pinning B3 needs)
 // ---------------------------------------------------------------------------------------------
 
-NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::span<u8> output) {
+NvResult NvdrvServer::HandleNvmap(Ioctl command, std::span<const u8> input,
+                                  std::span<u8> output) {
     constexpr u64 page_size = 0x1000;
     constexpr u32 page_bits = 12;
 
-    switch (command) {
+    if (command.group != GfxIpc::Nvdrv::kNvmapGroup) {
+        // nvmap::Ioctl1() only accepts group 0x1; any other group falls through to
+        // "Unimplemented ioctl" and returns NotImplemented.
+        return NvResult::NotImplemented;
+    }
+
+    switch (command.cmd) {
     case GfxIpc::Nvdrv::kNvmapCmdCreate: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocCreate>(input);
+        // WrapFixed() echoes the fixed block even on the failure returns below.
+        GfxIpc::Nvdrv::WriteFixed(output, params);
         LOG_DEBUG(Service_NVDRV, "(remote) nvmap IocCreate size={:#X}", params.size);
         if (params.size == 0) {
             // Same answer as NvMap::CreateHandle: a zero-sized handle is not a handle.
@@ -1858,7 +1961,10 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
         handle.orig_size = params.size;
         handle.size = (static_cast<u64>(params.size) + page_size - 1) & ~(page_size - 1);
         handle.aligned_size = handle.size;
-        handle.align = page_size;
+        // NvCore::NvMap::Handle starts with align == 0; Handle::Alloc() is what sets it. Keeping
+        // that ordering matters for IocParam(Alignment) on a handle that was created but not yet
+        // allocated (the in-process NvMap answers 0 there).
+        handle.align = 0;
 
         const u32 id = next_nvmap_handle_;
         next_nvmap_handle_ += 4;
@@ -1870,11 +1976,18 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
     }
     case GfxIpc::Nvdrv::kNvmapCmdFromId: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocFromId>(input);
+        GfxIpc::Nvdrv::WriteFixed(output, params);
         if (params.id == 0) {
             return NvResult::BadValue;
         }
         const auto it = nvmap_handles_.find(params.id);
         if (it == nvmap_handles_.end()) {
+            return NvResult::BadValue;
+        }
+        if (!it->second.allocated) {
+            // NvCore::NvMap::Handle::Duplicate() refuses an unallocated handle: duplication needs
+            // the memory accounting that only Alloc() establishes, so IocFromId fails with
+            // BadValue until IocAlloc has run.
             return NvResult::BadValue;
         }
         // Ids and handles are 1:1 in this tree (see NvCore::NvMap::IocFromId), so the "duplicate"
@@ -1886,6 +1999,7 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
     }
     case GfxIpc::Nvdrv::kNvmapCmdAlloc: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocAlloc>(input);
+        GfxIpc::Nvdrv::WriteFixed(output, params);
 
         // `address` is a guest VA and is meaningless here. The only usable address information is
         // the page list the backend appended after translation.
@@ -1905,6 +2019,17 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
             return NvResult::InvalidAddress;
         }
 
+        // nvmap::IocAlloc() validates and clamps the alignment before it looks the handle up, and
+        // WrapFixed() echoes that clamped value even when the call fails. Keep the same order so a
+        // failed call reports the same parameter block.
+        if (params.align != 0 && (params.align & (params.align - 1)) != 0) {
+            return NvResult::BadValue;
+        }
+        if (params.align < page_size) {
+            params.align = static_cast<u32>(page_size);
+        }
+        GfxIpc::Nvdrv::WriteFixed(output, params);
+
         const auto it = nvmap_handles_.find(params.handle);
         if (it == nvmap_handles_.end()) {
             LOG_ERROR(Service_NVDRV, "(remote) nvmap IocAlloc: unknown handle {:#X}",
@@ -1913,12 +2038,6 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
         }
         if (it->second.allocated) {
             return NvResult::InsufficientMemory;
-        }
-        if (params.align != 0 && (params.align & (params.align - 1)) != 0) {
-            return NvResult::BadValue;
-        }
-        if (params.align < page_size) {
-            params.align = static_cast<u32>(page_size);
         }
 
         // The backend translates exactly the handle's page-aligned size (it learned the size from
@@ -1951,11 +2070,17 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
                   "first_pa_page={:#X}",
                   params.handle, params.address, handle.physical_pages.size(), handle.align,
                   handle.physical_pages.front());
+        LOG_INFO(Service_NVDRV,
+                 "nvdrv-detail: nvmap IocAlloc handle={:#X} guest_va={:#X} size={:#X} pages={} "
+                 "align={:#X}",
+                 params.handle, params.address, handle.size, handle.physical_pages.size(),
+                 handle.align);
         GfxIpc::Nvdrv::WriteFixed(output, params);
         return NvResult::Success;
     }
     case GfxIpc::Nvdrv::kNvmapCmdFree: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocFree>(input);
+        GfxIpc::Nvdrv::WriteFixed(output, params);
         LOG_DEBUG(Service_NVDRV, "(remote) nvmap IocFree handle={:#X}", params.handle);
         if (params.handle == 0) {
             return NvResult::Success;
@@ -1982,6 +2107,7 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
     }
     case GfxIpc::Nvdrv::kNvmapCmdParam: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocParam>(input);
+        GfxIpc::Nvdrv::WriteFixed(output, params);
         if (params.handle == 0) {
             return NvResult::BadValue;
         }
@@ -2020,6 +2146,11 @@ NvResult NvdrvServer::HandleNvmap(u32 command, std::span<const u8> input, std::s
     }
     case GfxIpc::Nvdrv::kNvmapCmdGetId: {
         auto params = GfxIpc::Nvdrv::ReadFixed<GfxIpc::Nvdrv::NvmapIocGetId>(input);
+        GfxIpc::Nvdrv::WriteFixed(output, params);
+        if (params.handle == 0) {
+            // NvMap::IocGetId rejects a zero handle with BadValue before the EPERM check.
+            return NvResult::BadValue;
+        }
         if (nvmap_handles_.find(params.handle) == nvmap_handles_.end()) {
             // The device always answers AccessDenied here, whether or not the handle exists.
             return NvResult::AccessDenied;
@@ -2211,7 +2342,8 @@ bool NvdrvServer::FirstTime(u64 key) {
     return reported_unsupported_.try_emplace(key, true).second;
 }
 
-NvResult NvdrvServer::UnsupportedCommand(u32 token_kind, u32 command_raw, const char* reason) {
+NvResult NvdrvServer::UnsupportedCommand(u32 token_kind, u32 command_raw, const char* reason,
+                                         NvResult failure) {
     const u64 key = (static_cast<u64>(token_kind) << 32) | command_raw;
     if (FirstTime(key)) {
         LOG_ERROR(Service_NVDRV,
@@ -2219,7 +2351,7 @@ NvResult NvdrvServer::UnsupportedCommand(u32 token_kind, u32 command_raw, const 
                   "process: {}",
                   command_raw, token_kind, reason);
     }
-    return NvResult::NotSupported;
+    return failure;
 }
 
 } // namespace SuyuGfx

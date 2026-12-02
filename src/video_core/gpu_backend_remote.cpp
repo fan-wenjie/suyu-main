@@ -317,17 +317,43 @@ u64 RemoteGpuBackend::GetTicks() const {
 Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
     s32 method, u32 fd_token, Service::Nvidia::Ioctl command, std::span<const u8> input,
     std::span<const u8> inline_input, std::span<u8> output, std::span<u8> inline_output) {
+    // The in-process ioctl trace is logged at Debug level, which an Info-level filter drops, so
+    // this trace is the only record of which ioctls the guest issued and what came back for them.
+    const u32 group_value = static_cast<u32>(command.group);
+    const char group_char = (group_value >= 0x20 && group_value < 0x7F)
+                                ? static_cast<char>(group_value)
+                                : '?';
+    const u32 cmd_value = static_cast<u32>(command.cmd);
+
     const std::size_t header_size = GfxIpc::Nvdrv::IoctlRequestHeaderSize(method);
     if (header_size == 0) {
         LOG_ERROR(HW_GPU, "Remote GPU backend: invalid ioctl method {}", method);
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output.size() + inline_output.size(),
+                 static_cast<u32>(Service::Nvidia::NvResult::BadParameter));
         return Service::Nvidia::NvResult::BadParameter;
     }
     if (method != GfxIpc::Nvdrv::kMethodIoctl2 && !inline_input.empty()) {
         LOG_ERROR(HW_GPU, "Remote GPU backend: inline input on method {}", method);
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output.size() + inline_output.size(),
+                 static_cast<u32>(Service::Nvidia::NvResult::BadParameter));
         return Service::Nvidia::NvResult::BadParameter;
     }
     if (method != GfxIpc::Nvdrv::kMethodIoctl3 && !inline_output.empty()) {
         LOG_ERROR(HW_GPU, "Remote GPU backend: inline output on method {}", method);
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output.size() + inline_output.size(),
+                 static_cast<u32>(Service::Nvidia::NvResult::BadParameter));
         return Service::Nvidia::NvResult::BadParameter;
     }
 
@@ -342,6 +368,11 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
         LOG_ERROR(HW_GPU,
                   "Remote GPU backend: refusing an ioctl with in={} inline={} out={} inline_out={}",
                   input.size(), inline_bytes, output.size(), inline_output.size());
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output_bytes, static_cast<u32>(Service::Nvidia::NvResult::BadParameter));
         return Service::Nvidia::NvResult::BadParameter;
     }
 
@@ -370,17 +401,32 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
     if (!stored) {
         // Unreachable: every store above targets a span sized from the same constants.
         LOG_ERROR(HW_GPU, "Remote GPU backend: failed to serialize an ioctl request");
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output_bytes, static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
         return Service::Nvidia::NvResult::NotImplemented;
     }
 
     std::scoped_lock lk{channel_mutex};
     if (!channel) {
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output_bytes, static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
         return Service::Nvidia::NvResult::NotImplemented;
     }
     if (!channel->Send(GfxIpc::MakeFrameHeader(method, payload_size),
                        std::span<const u8>{payload})) {
         LOG_ERROR(HW_GPU, "Remote GPU backend: failed to send ioctl 0x{:08X}; dropping the channel",
                   command.raw);
+        LOG_INFO(HW_GPU,
+                 "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                 "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                 method, fd_token, command.raw, group_value, group_char, cmd_value, input.size(),
+                 output_bytes, static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
         channel.reset();
         return Service::Nvidia::NvResult::NotImplemented;
     }
@@ -396,6 +442,12 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
             LOG_ERROR(HW_GPU,
                       "Remote GPU backend: the gfx process stopped answering ioctl 0x{:08X}",
                       command.raw);
+            LOG_INFO(HW_GPU,
+                     "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                     "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                     method, fd_token, command.raw, group_value, group_char, cmd_value,
+                     input.size(), output_bytes,
+                     static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
             channel.reset();
             return Service::Nvidia::NvResult::NotImplemented;
         }
@@ -408,6 +460,12 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
                           "Remote GPU backend: malformed response to ioctl 0x{:08X} ({} bytes, "
                           "expected {})",
                           command.raw, response.size(), output_bytes);
+                LOG_INFO(HW_GPU,
+                         "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                         "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                         method, fd_token, command.raw, group_value, group_char, cmd_value,
+                         input.size(), output_bytes,
+                         static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
                 return Service::Nvidia::NvResult::NotImplemented;
             }
 
@@ -418,6 +476,12 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
                 std::memcpy(inline_output.data(), parsed->output.data() + output.size(),
                             inline_output.size());
             }
+            const u32 result_value = static_cast<u32>(parsed->result);
+            LOG_INFO(HW_GPU,
+                     "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                     "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                     method, fd_token, command.raw, group_value, group_char, cmd_value,
+                     input.size(), output.size() + inline_output.size(), result_value);
             return static_cast<Service::Nvidia::NvResult>(static_cast<u32>(parsed->result));
         }
 
@@ -430,6 +494,12 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
                           "Remote GPU backend: too many event signals while waiting for ioctl "
                           "0x{:08X}",
                           command.raw);
+                LOG_INFO(HW_GPU,
+                         "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                         "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                         method, fd_token, command.raw, group_value, group_char, cmd_value,
+                         input.size(), output_bytes,
+                         static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
                 channel.reset();
                 return Service::Nvidia::NvResult::NotImplemented;
             }
@@ -441,6 +511,12 @@ Service::Nvidia::NvResult RemoteGpuBackend::ExchangeIoctl(
             LOG_ERROR(HW_GPU,
                       "Remote GPU backend: giving up on ioctl 0x{:08X} after {} unexpected frames",
                       command.raw, unexpected);
+            LOG_INFO(HW_GPU,
+                     "ioctl-trace: method={} fd=0x{:X} raw=0x{:08X} group=0x{:02X}('{}') "
+                     "cmd=0x{:02X} in={} out={} result=0x{:08X}",
+                     method, fd_token, command.raw, group_value, group_char, cmd_value,
+                     input.size(), output_bytes,
+                     static_cast<u32>(Service::Nvidia::NvResult::NotImplemented));
             channel.reset();
             return Service::Nvidia::NvResult::NotImplemented;
         }

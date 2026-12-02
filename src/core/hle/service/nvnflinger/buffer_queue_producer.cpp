@@ -26,7 +26,7 @@ namespace Service::android {
 
 BufferQueueProducer::BufferQueueProducer(Service::KernelHelpers::ServiceContext& service_context_,
                                          std::shared_ptr<BufferQueueCore> buffer_queue_core_,
-                                         Service::Nvidia::NvCore::NvMap& nvmap_)
+                                         Service::Nvidia::NvCore::NvMapBackend& nvmap_)
     : service_context{service_context_}, core{std::move(buffer_queue_core_)}
     , slots(core->slots)
     , nvmap(nvmap_)

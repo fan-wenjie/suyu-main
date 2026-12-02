@@ -157,6 +157,10 @@ Module::Module(Core::System& system)
     // falls back to CreateGPU() while SUYU_GFX_PROCESS stays set, keeps the in-process path.
     if (auto* const remote_backend = VideoCore::RemoteGpuBackend::From(system.GPU())) {
         remote = remote_backend;
+        // nvnflinger still runs in this process and owns the guest-visible BufferQueues. Its
+        // GraphicBuffer bookkeeping (duplicate/pin/unpin/free) needs a table to talk to, but the
+        // real one is in suyu_gfx; RemoteNvMap is that process-local shadow.
+        remote_nvmap = std::make_unique<NvCore::RemoteNvMap>();
         // P5-B4: method 3000 frames are dispatched by the transport into this trampoline, which
         // signals the guest KEvent for the slot. Installed here (and cleared by the destructor)
         // so that a request that arrives before the bridge exists cannot call into a dead Module.
@@ -238,6 +242,18 @@ NvCore::Container& Module::GetContainer() {
         UNREACHABLE_MSG("Module::GetContainer(): the nvmap/Host1x core lives in suyu_gfx");
     }
     return *container;
+}
+
+NvCore::NvMapBackend& Module::GetNvMapBackend() {
+    if (container != nullptr) {
+        // Single-process: the real table, exactly the object every nvnflinger path used before.
+        return container->GetNvMapFile();
+    }
+
+    // Remote mode: the table lives in the frontend. This shadow only serves GraphicBuffer's
+    // emulator-internal reference counting; guest nvmap ioctls never go through it.
+    ASSERT(remote_nvmap != nullptr);
+    return *remote_nvmap;
 }
 
 NvCore::SessionId Module::OpenSession(Kernel::KProcess* process) {

@@ -219,7 +219,10 @@ private:
         Service::Nvidia::Ioctl command, std::span<const u8> input, std::span<u8> output,
         s32 method);
 
-    [[nodiscard]] Service::Nvidia::NvResult HandleNvmap(u32 command, std::span<const u8> input,
+    /// Handles one nvmap ioctl. `command` is the raw Ioctl word: the handler checks both the group
+    /// (nvmap only accepts 0x1) and the command id, exactly like Devices::nvmap::Ioctl1().
+    [[nodiscard]] Service::Nvidia::NvResult HandleNvmap(Service::Nvidia::Ioctl command,
+                                                        std::span<const u8> input,
                                                         std::span<u8> output);
 
     // -------------------------------------------------------------------------------------
@@ -295,11 +298,12 @@ private:
     bool SendResponse(s32 method, Service::Nvidia::NvResult result, std::span<const u8> output,
                       std::span<const u8> inline_output);
 
-    /// Reports a command that cannot be executed in this process. Returns the error the guest
-    /// should see; logs the reason once per (device kind, command) so a per-frame ioctl cannot
-    /// flood the log.
-    Service::Nvidia::NvResult UnsupportedCommand(u32 token_kind, u32 command_raw,
-                                                 const char* reason);
+    /// Reports a command that cannot be executed in this process. Returns `failure` (by default
+    /// NotSupported, for device kinds that are not bridged at all) and logs the reason once per
+    /// (device kind, command) so a per-frame ioctl cannot flood the log.
+    Service::Nvidia::NvResult UnsupportedCommand(
+        u32 token_kind, u32 command_raw, const char* reason,
+        Service::Nvidia::NvResult failure = Service::Nvidia::NvResult::NotSupported);
 
     /// True the first time `key` is seen. Used to log a diagnostic exactly once.
     [[nodiscard]] bool FirstTime(u64 key);

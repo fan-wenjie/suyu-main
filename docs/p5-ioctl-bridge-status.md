@@ -7,6 +7,9 @@
 > 上一轮（P5-B2）的阻塞点「`DeviceMemoryManager` 没有收 PA 的入口」已按任务书授权消除。
 > **P6.1（收尾）**：远程 `QueryEvent` 补齐 `/dev/nvhost-ctrl-gpu`、`/dev/nvhost-gpu` 的固定事件，
 > remote `Close` 改为幂等——修掉双进程 ~3 s 跳 0 崩溃。见 §9。
+> **D4（本轮）**：VI / NVNflinger 的 `Module::GetContainer()` 崩溃已消除；remote 模式下
+> `SharedBufferManager` 的 nvmap 操作真正转发到前端，nvnflinger 的 host 侧引用计数走影子表，
+> BufferQueue 由远端 compose 分支持续回收。见 §11。
 
 ---
 
@@ -277,10 +280,12 @@ ioctl 响应交错，把帧流写坏。回调因此只入队，reader 线程之�
    已挂上的 watcher 触发 → 3000 → 后端 `KEvent::Signal` → guest 被唤醒。
    **这就是本轮预期能达到的最远处：命令流真正开始连续执行，事件等待不再挂死。**
 10. 仍然会撞上的下一道墙（不在本轮范围，失败点明确）：
-    - `SharedBufferManager::CreateSession()` 在远程模式下 `container == nullptr` →
-      `Module::GetContainer()` 的 `UNREACHABLE_MSG`（与 B1 轮一致，属于 P5 之后的部分）；
+    - ~~`SharedBufferManager::CreateSession()` 在远程模式下 `container == nullptr` →
+      `Module::GetContainer()` 的 `UNREACHABLE_MSG`~~：**D4 已修复**，见 §11；
     - nvdisp / NVDEC / VIC 设备节点仍是带原因的 `NotSupported`；
     - 前端没有 `MapSharedMem`（NVDRV IPC cmd 5 未接线），`IocParam(IsSharedMemMapped)` 恒为 0。
+    - **D4 之后仍然存在**：远端 `nvdisp_disp0` 合成没有 wire 方法，双进程下 layer 会被回收但
+      不会真正显示；这不是崩溃，见 §11.5。
 
 默认（不设 `SUYU_GFX_PROCESS`）时：`Map()` 路径、`nvhost_*` 设备实现、`gpu_backend_remote`
 的 3000 分支都不参与，单进程行为不变（`MapRawPages` 只被前端调用；pump 只在
@@ -530,3 +535,236 @@ SUYU_GFX_PROCESS=1 bash tools/verify_pc.sh 运行
 
 单进程回归不受影响；`src/gfx_ipc/**`、`src/suyu_gfx/**`、`src/video_core/gpu_backend_remote.*`
 本轮没有改动。
+
+---
+
+## 10. D1：前端日志落盘与日志文件布局
+
+### 10.1 问题
+
+双进程排查时最大的盲点是 **`suyu_gfx.exe` 的日志一行都没有落盘**：`nvdrv_server.cpp`
+（全部 ioctl）、`main.cpp` 的日志全部消失，只剩后端 `frontend_common/config.cpp` 的 4 行。
+
+根因是 `Common::Log` 的 `FileBackend` 构造语义：它先把已存在的日志 `rename` 成
+`<name>.old.txt`，再以 Write 模式重新创建。两个进程都启动时，后启动的前端会试图 rename
+正被后端打开的 `suyu_log.txt`——Windows 不允许 rename 打开中的文件，rename 失败后前端再
+以 Write 打开同一个文件也会被共享模式挡掉，于是前端的 file backend 什么也没写出去。
+同一时刻后端还在写这个文件，日志内容也被互相截断。与此同时 `CreateProcessW` 用
+`CREATE_NO_WINDOW` 启动前端，stdout 没有任何去处，崩溃时连 `printf` 的现场也没有。
+
+### 10.2 日志文件布局
+
+| 文件 | 写入者 | 内容 |
+|---|---|---|
+| `suyu_log.txt` | 后端 `suyu.exe` | 与以前完全一致；启动时旧文件轮转为 `suyu_log.txt.old.txt` |
+| `suyu_gfx_log.txt` | 前端 `suyu_gfx.exe` | 前端全部 `LOG_*`，含 `nvdrv_server.cpp` 的 ioctl 记录；旧文件轮转为 `suyu_gfx_log.txt.old.txt` |
+| `suyu_gfx_stdout.log` | 前端 stdout/stderr | 每次启动由后端以 `CREATE_ALWAYS` 重新创建；前端崩溃、没走到 `Log::Stop()` 时仍有 `SUYU_GFX STARTUP/BACKING/CHANNEL/EXIT` 等现场 |
+
+三者默认都在 `E:/suyu-data/user/log/`（即后端 `GetSuyuPath(SuyuPath::LogDir)`）。
+`suyu_log.txt` 和 `suyu_gfx_log.txt` 是两个独立的轮转链，因此前端启动不会 rename / 截断
+后端正在写的文件。
+
+### 10.3 实现
+
+1. **`src/common/logging.cpp`**：`Initialize()` 解析新增的 `SUYU_LOG_FILE` / `SUYU_LOG_DIR`。
+   `SUYU_LOG_FILE` 是绝对路径时直接使用，否则相对于 `SUYU_LOG_DIR`（未设置时仍是
+   `GetSuyuPath(SuyuPath::LogDir)`）。两者都未设置时路径与轮转行为与改动前一致。另新增
+   `SetFileBackendPath()`：进程内覆盖优先于环境变量，供前端使用，保证即使 setenv 失败也
+   不会退回到 `suyu_log.txt`。
+2. **`src/suyu_gfx/main.cpp`**：新增 `--gfx-log-file <path>`。在 `Common::Log::Initialize()`
+   之前调用 `Common::Log::SetFileBackendPath()`，并把路径拆成 `SUYU_LOG_DIR` + `SUYU_LOG_FILE`
+   写入自己的进程环境；没有该参数时回退到本进程解析的 `LogDir/suyu_gfx_log.txt`。同时把
+   本进程的 `log_flush_line` 打开：前端可能被后端 `TerminateProcess` 或在 `Log::Stop()` 之前
+   崩溃，逐行 flush 保证最后一条 ioctl 记录不会留在 4 KiB stdio 缓冲里。
+3. **`src/core/core.cpp`**：后端用自己的 `GetSuyuPath(SuyuPath::LogDir)` 构造绝对路径，经
+   `--gfx-log-file "..."` 传给前端——前端自己解析的 portable/`%APPDATA%` 目录可能和后端
+   配置的自定义用户目录不同，绝对路径是唯一可靠的做法。同时用可继承的 `CreateFileW`
+   句柄填 `STARTF_USESTDHANDLES`（`hStdInput` 用 NUL，`hStdOutput`/`hStdError` 指向
+   `suyu_gfx_stdout.log`），`CreateProcessW` 返回后父进程立即关掉自己的副本。
+4. **`tools/verify_pc.sh`**：`run()` 启动一次运行，`exitrun()` 汇总日志。双进程模式
+   （`SUYU_GFX_PROCESS` 非空）会额外读取 `suyu_gfx_log.txt`，打印 Critical/Error 计数、
+   `nvdrv_server.cpp` 行数以及最后 25 行；单进程模式前端文件不存在，直接跳过，不报错。
+
+### 10.4 读日志
+
+```bash
+# 双进程：两个日志都应该有内容
+SUYU_GFX_PROCESS=1 bash tools/verify_pc.sh 运行
+
+# 只看前端 nvdrv 记录
+grep 'nvdrv_server.cpp' E:/suyu-data/user/log/suyu_gfx_log.txt | head
+
+# 前端崩溃现场（stdout/stderr）
+tail -n 40 E:/suyu-data/user/log/suyu_gfx_stdout.log
+```
+
+如果 `suyu_gfx_log.txt` 不存在，先在后端日志里确认 `suyu_gfx log: '<path>' (stdout/stderr
+archive: '<path>')` 与 `Started suyu_gfx.exe (pid ...)` 两行都在；如果存在但为空，检查
+`--gfx-log-file` 的父目录是否可写。前端日志开头应有 `Logging to '<path>'` 与
+`suyu_gfx: logging to '<path>'`，随后是 `suyu_gfx: nvdrv ioctl server ready ...`。
+
+---
+
+## 11. D4：VI / NVNflinger 的 nvmap 路径（`Module::GetContainer()` 修复）
+
+> 本轮**未编译、未运行、未提交 git**（按要求由调度方执行）。
+
+### 11.1 方案对比与选择
+
+| 方案 | 做法 | 结论 |
+|---|---|---|
+| **A（采用）** | guest 可见的 nvmap 操作（`OpenSession`/`CloseSession`、`IocCreate`/`IocAlloc`/`IocFree`）真转发给前端；nvnflinger 的 host 侧 `GraphicBuffer` 引用计数用 `RemoteNvMap` 影子表；`SurfaceFlinger::ComposeDisplay` 在 remote 下回收 BufferQueue 但不调用 `nvdisp` | 不改 wire、不改前端、单进程零变化；guest 侧语义与单进程对齐。代价是 split 下无真实显示，见 §11.4 |
+| **B（哑 nvmap）** | 给 `BufferQueueProducer` 一个所有操作都成功/返回 0 的假 `NvMap`；`SharedBufferManager` 跳过 nvmap | 拒绝。`GetSharedBufferMemoryHandleId` 会把一个前端不存在的 handle 交给 guest，guest 后续 `MapBufferEx`/`IocFree` 对不上；`IocAlloc` 也没有建立前端页表。这是“把失败路径变成成功”，语义和单进程不一致 |
+| **C（完整 IPC）** | 新增 nvmap `Pin/Duplicate/Free` 与 `Composite(handle)` 的 wire 方法，前端 `NvMap`/`nvdisp` 执行 | 长期正确，但本轮 `src/suyu_gfx/**` 由 D1 占用、`src/gfx_ipc/**` 由 D2 占用，无法同时改两端；留作后续。D4 不新增 wire 结构 |
+| **D（后端自建 Container）** | 后端构造本地 `Container`/`NvMap` | 不可能。`Container`/`NvMap` 的构造函数都要求真实 `Tegra::Host1x::Host1x&`，而 `RemoteGpuBackend::Host1x()` 是 `UNREACHABLE`（P4 已定） |
+
+方案 A 的核心判断是：**区分“guest 可见的 nvmap ioctl”和“host 侧 nvnflinger 内部的 pin/dup”**。
+前者必须是真的，后者只影响本进程的显示合成，不影响 guest 的返回值或页表。
+
+### 11.2 三个问题的回答
+
+#### 1. `NvCore::NvMap::PinHandle` 在单进程下做了什么？
+
+`src/core/hle/service/nvdrv/core/nvmap.cpp` 的 `NvMap::PinHandle()`：
+
+1. `GetHandle(handle)`；不存在返回 0。
+2. 加 `handle->mutex`。若 `pins == 0`：
+   - 若 handle 在 `unmap_queue` 里（之前 `UnpinHandle` 放置的），直接从队列移除并复用已有
+     `d_address`；
+   - 若 `session->has_preallocated_area` 且 `session->mapper->IsInBounds(vaddress, map_size)`，
+     走 `session->mapper->Map(vaddress, map_size)`，并把 `in_heap` 置真；
+   - 否则在 `host1x.MemoryManager()`（SMMU）里 `Allocate(AlignUp(map_size, 64 KiB))`，再
+     `smmu.Map(address, vaddress, map_size, session->asid, true)`。
+3. `low_area_pin == true` 时另外在 `host1x.Allocator()` 里分配 low-area GMMU 地址并
+   `host1x.gmmu_manager.Map(...)`。
+4. `pins++`，返回 `d_address`（或 low-area 的 `pin_virt_address`）。
+
+所以它确实做 **SMMU / Host1x GMMU 映射**，不是纯引用计数。remote 模式下的等价物只能是
+前端 `NvMap::PinHandle`（前端有自己的 Host1x/SMMU），后端没有能返回同一个 DAddr 的 API，也
+没有对应的 wire 方法。因此 D4 的 `RemoteNvMap::PinHostHandle()` 只维护影子 pin 计数并返回 0；
+它**不能**用于真实合成。
+
+同样的边界也适用于 `DuplicateHostHandle`/`FreeHostHandle`：影子表不把这些内部引用写进
+前端 `NvMap`。如果 guest 在 host 仍持有某个 `GraphicBuffer` 时主动 `IocFree` 同一个 handle，
+前端会先释放该 handle 的内存；但后端只保存 handle id，既不 pin 也不合成（`nvdisp` 已绕过），
+所以不会发生 use-after-free，只是 handle 的前端生命周期比单进程更短。真正要做到与单进程
+的 `internal_dupes` 完全一致，需要把 dup/free 也做成 IPC（见方案 C）。
+
+#### 2. guest 在 `CreateManagedDisplaySeparableLayer` 之后会不会真的用这个 layer 的 buffer？
+
+会。`CreateManagedDisplaySeparableLayer` 只是返回 layer id（见
+`src/core/hle/service/am/display_layer_manager.cpp:91-103`）。guest 随后通过
+`IApplicationDisplayService::OpenLayer()`（`application_display_service.cpp:201-229`）拿到
+`NativeWindow{producer_binder_id}`，再走 `IHOSBinderDriver::TransactParcel` 的
+`SetPreallocatedBuffer(14)`、`DequeueBuffer(3)`、`QueueBuffer(7)` 等 transaction；
+`BufferQueueProducer::Transact`/`SetPreallocatedBuffer` 会把这些请求落实到
+`GraphicBuffer(nvmap, buffer)`。只要 title 走 VI/nvnflinger 呈现（本树里这是正常路径），
+它就会用到这个 layer 的 buffer。
+
+另一条容易混淆的路径是系统共享 buffer：`IManagerDisplayService::CreateSharedLayerSession`
+→ `SharedBufferManager::CreateSession`，以及 `ISystemDisplayService::AcquireSharedFrameBuffer` /
+`PresentSharedFrameBuffer`。这条路径用的是 `SharedBufferManager` 自己创建的 nvmap handle，
+D4 也一并修复（见 §11.3）。
+
+#### 3. 选定方案下，remote 模式的 layer buffer 能否正常使用？
+
+- **guest 可见的部分：能。** guest 的 nvmap `IocCreate`/`IocAlloc`/`IocFree` 通过
+  `Module::Ioctl1()` 真转发到前端，handle 编号就是前端返回的编号；
+  `GetSharedBufferMemoryHandleId` 返回的也是同一个 handle。`SetPreallocatedBuffer` /
+  `DequeueBuffer` / `QueueBuffer` 的 BufferQueue 语义不变，`GraphicBuffer` 的 host 侧
+  duplicate/pin/unpin/free 只是在影子表里记账，不会影响 guest 的返回值。
+- **host 显示：不能。** split 模式下 `nvdisp_disp0` 在前端，P5 wire 没有按 nvmap handle
+  合成的方法，前端也没有 nvdisp 处理；因此 `nvdisp_disp0::Composite()` 无法调用，
+  `PinHostHandle()` 返回的 0 也不该被拿去合成。结果是没有画面输出（P4 前端本来就是
+  headless 方向），但 guest 不会因此崩。
+- **不崩的保证：** `SurfaceFlinger::ComposeDisplay()` 在 `IsRemote()` 为真时不走
+  `GetDevice<nvdisp_disp0>()`（它在 remote 下必然返回 nullptr），而是进入
+  `ComposeDisplayRemote()`：每个 vsync 对可见 layer 的 `BufferItemConsumer` 做
+  `AcquireBuffer` + `ReleaseBuffer`，让 BufferQueue 的 slot 持续回收。否则 producer 用尽
+  slot 后 guest 会阻塞在 `DequeueBuffer` 的等待事件上，表现为“没有崩溃但不再前进”。
+  这是明确的降级，不是伪造 guest 返回值：guest 看到的是 BufferQueue 的正常排队/释放，
+  只是 host 端没有把它合成上屏。
+
+### 11.3 改动文件与理由
+
+| 文件 | 改动 |
+|---|---|
+| `src/core/hle/service/vi/shared_buffer_manager.cpp` | `CreateSession` 的 `container.OpenSession` 改为 `m_nvdrv->OpenSession`；`DestroySession` 的 `container.CloseSession` 改为 `m_nvdrv->CloseSession`（`Module` 在单进程下逐字转发给 `Container`，remote 下用轻量 session 表）。新增 `CreateNvMapHandleRemote`/`AllocNvMapHandleRemote`/`FreeNvMapHandleRemote`，用 `Module::Ioctl1()` 发 group `0x1` 的 cmd `0x1`/`0x4`/`0x5`；`AllocateHandleForBuffer`/`FreeHandle` 只在 `IsRemote()` 分支走它们，单进程分支原样保留。`WriteAppletCaptureBuffer` 的 `Host1x().MemoryManager().ApplyOpOnPointer` 在 remote 下跳过并一次性 warning。 |
+| `src/core/hle/service/nvdrv/core/nvmap.h` | 新增 `NvMapBackend` 接口（`DuplicateHostHandle`/`PinHostHandle`/`UnpinHostHandle`/`FreeHostHandle`），`NvMap` 继承并实现；新增 `RemoteNvMap` 影子实现。 |
+| `src/core/hle/service/nvdrv/core/nvmap.cpp` | `NvMap` 的四个 wrapper 直接转发到原有 `DuplicateHandle`/`PinHandle`/`UnpinHandle`/`FreeHandle`；`RemoteNvMap` 的计数/告警实现。 |
+| `src/core/hle/service/nvdrv/nvdrv.h` | 新增 `GetNvMapBackend()` 声明、`remote_nvmap` 成员、`NvMapBackend`/`RemoteNvMap` 前置声明。 |
+| `src/core/hle/service/nvdrv/nvdrv.cpp` | remote 构造分支创建 `RemoteNvMap`；`GetNvMapBackend()` 单进程返回 `container->GetNvMapFile()`，remote 返回影子表。 |
+| `src/core/hle/service/nvnflinger/surface_flinger.cpp` / `.h` | `CreateBufferQueue` 改用 `GetNvMapBackend()`；`ComposeDisplay` 增加 `IsRemote()` 分支和 `ComposeDisplayRemote()`。 |
+| `src/core/hle/service/nvnflinger/buffer_queue_producer.cpp` / `.h` | `NvMap&` → `NvMapBackend&`，其余逻辑不变。 |
+| `src/core/hle/service/nvnflinger/ui/graphic_buffer.cpp` / `.h` | `NvMap&` → `NvMapBackend&`；调用四个 host 侧 wrapper，不再直接调用 `NvMap` 接口。 |
+| `docs/p5-ioctl-bridge-status.md` | 本节。 |
+
+没有改 `src/gfx_ipc/**`（无新 wire 结构，`static_assert` 无需新增），没有改
+`src/video_core/gpu_backend.h` 的任何虚函数，没有改 `src/suyu/**`、`src/android/**`、
+`src/suyu_gfx/**`、`src/common/**`。
+
+### 11.4 单进程路径为什么逐条不变
+
+- `NvMap` 的四个 wrapper（`nvmap.cpp:328-344`）是**一行转发**：
+  `DuplicateHostHandle` → `DuplicateHandle`，`PinHostHandle` → `PinHandle`，
+  `UnpinHostHandle` → `UnpinHandle`，`FreeHostHandle` → `FreeHandle`。参数、返回值、
+  异常/告警路径都没有变；`GraphicBuffer` 只是把调用名换成了 wrapper，落到同一实现。
+- `SurfaceFlinger::CreateBufferQueue` 的 `GetNvMapBackend()` 在单进程返回
+  `container->GetNvMapFile()`，与原来的 `nvdrv->GetContainer().GetNvMapFile()` 是同一个对象。
+- `SurfaceFlinger::ComposeDisplay` 的 `IsRemote()` 分支只在 remote 为真时进入；为假时
+  下一行仍是原来的 `m_composer.ComposeLocked(..., *GetDevice<nvdisp_disp0>(disp_fd))`，
+  连表达式和求值顺序都没变。
+- `SharedBufferManager::CreateSession`/`DestroySession` 在单进程下走 `Module::OpenSession`/
+  `CloseSession`，而这两个函数的第一行就是 `container->OpenSession/CloseSession`，与原来
+  直接调用 `container` 等价（且 `Module::OpenSession` 本来就被 `NVDRV::Initialize` 使用）。
+- `AllocateHandleForBuffer`/`FreeHandle` 的 `if (nvdrv.IsRemote())` 之后，单进程分支仍是
+  原来的 `GetDevice<nvmap>` + `ASSERT` + `CreateNvMapHandle`/`AllocNvMapHandle`/
+  `FreeNvMapHandle` 代码，没有改动。
+- `WriteAppletCaptureBuffer` 的 `if (!m_nvdrv->IsRemote())` 为真时仍是原来的
+  `ApplyOpOnPointer`；remote 分支只跳过本进程不存在的 Host1x。
+- `RemoteNvMap` 只在 `Module` 的 remote 构造分支 `make_unique`；单进程
+  `remote_nvmap == nullptr`，`GetNvMapBackend()` 走 `container`，不会触碰它。
+
+### 11.5 预期结果、可能的下一处失败与日志读法
+
+**预期（双进程 30 s）**
+
+1. 不再出现：
+   ```
+   Critical ... nvdrv.cpp: GetContainer: unreachable Module::GetContainer(): ...
+   ```
+2. 后端日志会出现一次（且仅一次）：
+   ```
+   Warning Service.Nvnflinger: split mode: nvdisp composition is not bridged yet; ...
+   ```
+   这是本方案的已知降级，不是错误。
+3. `ioctl-trace` 的最后一条应晚于约 3.347 s；如果 title 继续提交，应该持续看到
+   `group='H'` 的 SubmitGPFIFO 和 nvmap 的 Create/Alloc/Free。
+4. 单进程 45 s：`Critical 0 / Error 0 / exit=124`；日志中的 nvmap 路径仍走
+   `Devices::nvmap`，不出现 `RemoteNvMap` 或 `split mode` 字样。
+
+**可能的下一处失败**
+
+| 现象 | 解读 / 下一步 |
+|---|---|
+| 仍出现 `unreachable Module::GetContainer()` | 还有一条未改到的调用方；按 backtrace 找 `GetContainer` 的调用点（应在 `shared_buffer_manager.cpp` / `surface_flinger.cpp` 之外）。 |
+| `nvmap IocAlloc: handle ... was not created through this Module` | `SharedBufferManager` 的 `IocCreate` 没有成功/没有经过 `TrackRemoteNvmapResult`；先看同一 fd 的 `ioctl-trace` 是否有一条 `group=0x01 cmd=0x01`。 |
+| `nvmap IocAlloc: guest VA ... is not backed by guest DRAM` / `InvalidAddress` | `GetRawPhysicalPageList()` 对 `MapSharedBufferIntoProcessAddressSpace()` 的 `IoMemory` 页没有返回 PA；先确认 `SharedBufferManager::CreateSession` 的失败结果，再看 `GetSharedBufferMemoryHandleId` 是否被 guest 调用。 |
+| 没有 Critical，但 3.35 s 后 `ioctl-trace` 不再增长 | guest 可能卡在 BufferQueue 等待。查 `BufferQueueProducer::DequeueBuffer` / `QueueBuffer` 的 debug 日志、`ComposeDisplayRemote` 是否每个 vsync 都执行、以及 `suyu_gfx_log.txt` 是否仍在收帧。 |
+| `RemoteNvMap: pin count imbalance` / `dupe imbalance` | host 侧 `GraphicBuffer` 生命周期异常（重复 `SetPreallocatedBuffer`、析构顺序）；通常不致命，但会说明某个 slot 被替换时旧 buffer 未释放。 |
+| 前端日志里出现 `nvdisp`/`NotSupported` | 本方案不会主动调用远端 nvdisp；如果出现，说明还有一条 `GetDevice<nvdisp_disp0>` 路径没被 `IsRemote()` 保护，按调用点补。 |
+
+**读日志**
+
+```bash
+SUYU_GFX_PROCESS=1 DURATION=30 bash tools/verify_pc.sh 运行
+grep -n "unreachable Module::GetContainer\|ioctl-trace\|nvmap IocAlloc\|split mode" \
+  E:/suyu-data/user/log/suyu_log.txt | tail -n 40
+grep -n "CreateManagedDisplaySeparableLayer\|CreateBufferQueue\|SetPreallocatedBuffer\|DequeueBuffer\|QueueBuffer" \
+  E:/suyu-data/user/log/suyu_log.txt | head -n 40
+```
+
+单进程回归时同样的 grep 不应匹配到 `split mode` / `RemoteNvMap`；若匹配到，说明
+`IsRemote()` 判断或 `remote_nvmap` 初始化有误。
+
+

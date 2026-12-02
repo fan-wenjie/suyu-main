@@ -146,6 +146,39 @@ private:
 #endif
 };
 
+#ifdef _WIN32
+
+/// @brief Opens an inheritable handle the frontend can use for stdout and stderr.
+///
+/// The child keeps the handle open for its whole lifetime and the kernel keeps the file object
+/// alive, so the parent only needs its copy during CreateProcess(). CREATE_ALWAYS gives every
+/// launch a fresh archive instead of appending to a previous crash.
+HANDLE OpenGfxStdoutArchive(const std::filesystem::path& path) {
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    security.lpSecurityDescriptor = nullptr;
+
+    return CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+/// @brief Opens an inheritable handle for the frontend's standard input.
+///
+/// The emulator is usually a GUI process with no usable stdin, but STARTF_USESTDHANDLES expects a
+/// valid inheritable handle for all three slots; the NUL device is always readable and writable.
+HANDLE OpenGfxStdInput() {
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    security.lpSecurityDescriptor = nullptr;
+
+    return CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+#endif
+
 } // Anonymous namespace
 
 /// The emulator core's implementation of the narrow host-service interface the GPU stack sees.
@@ -446,6 +479,23 @@ struct System::Impl {
             return nullptr;
         }
 
+        // Log layout for the split run. The frontend gets its own file in the same directory as
+        // this process' log; it must not be suyu_log.txt because Common::Log's FileBackend renames
+        // an existing log to *.old.txt and then truncates the file, so a second writer would
+        // rotate or destroy the backend's log while this process still has it open.
+        //
+        // The absolute path is passed on the command line: the frontend resolves its own data
+        // directory (portable "user" next to the binary, otherwise %APPDATA%/suyu) and would pick
+        // a different place than this process when a custom user directory is configured.
+        const std::filesystem::path log_dir =
+            Common::FS::GetSuyuPath(Common::FS::SuyuPath::LogDir);
+        const std::filesystem::path gfx_log_file = log_dir / L"suyu_gfx_log.txt";
+        const std::filesystem::path gfx_stdout_file = log_dir / L"suyu_gfx_stdout.log";
+        void(Common::FS::CreateDirs(log_dir));
+        LOG_INFO(Core, "suyu_gfx log: '{}' (stdout/stderr archive: '{}')",
+                 Common::FS::PathToUTF8String(gfx_log_file),
+                 Common::FS::PathToUTF8String(gfx_stdout_file));
+
         // Unique per launch: a relaunch must not collide with the pipe instance of a frontend that
         // has not finished exiting yet. Channel names allow [A-Za-z0-9_.-] only.
         static std::atomic<u32> launch_index{};
@@ -465,16 +515,54 @@ struct System::Impl {
         }
 
         // Launch contract shared with the frontend; the numbers are u64 decimals. The channel name
-        // is restricted to [A-Za-z0-9_.-] by the transport, so a byte-wise widening is exact.
+        // is restricted to [A-Za-z0-9_.-] by the transport, so a byte-wise widening is exact. The
+        // log path is quoted: a custom user directory may contain spaces.
         const std::wstring command_line =
             L"\"" + exe_path.wstring() + L"\" --gfx-channel " +
             std::wstring(channel_name.begin(), channel_name.end()) + L" --gfx-backing " +
             std::to_wstring(reinterpret_cast<u64>(backing_handle)) + L" --gfx-backing-size " +
             std::to_wstring(static_cast<u64>(backing.size)) + L" --gfx-virtual-size " +
-            std::to_wstring(static_cast<u64>(kGuestVirtualReserveSize));
+            std::to_wstring(static_cast<u64>(kGuestVirtualReserveSize)) + L" --gfx-log-file \"" +
+            gfx_log_file.wstring() + L"\"";
+
+        // The frontend's stdout/stderr are archived in the log directory: a crash that never
+        // reaches Log::Stop() still leaves its startup markers and any stderr text behind, and
+        // CREATE_NO_WINDOW means there is no console that could show them otherwise.
+        HANDLE std_output = OpenGfxStdoutArchive(gfx_stdout_file);
+        HANDLE std_input = INVALID_HANDLE_VALUE;
+        bool close_std_input = false;
+        const DWORD stdout_archive_error =
+            std_output == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (std_output == INVALID_HANDLE_VALUE) {
+            LOG_WARNING(Core, "Could not open the suyu_gfx stdout archive ('{}', error {}); the "
+                              "frontend's stdout/stderr stay unredirected",
+                        Common::FS::PathToUTF8String(gfx_stdout_file), stdout_archive_error);
+        }
 
         STARTUPINFOW startup_info{};
         startup_info.cb = sizeof(startup_info);
+        if (std_output != INVALID_HANDLE_VALUE) {
+            std_input = OpenGfxStdInput();
+            close_std_input = std_input != INVALID_HANDLE_VALUE;
+            if (!close_std_input) {
+                const DWORD std_input_error = GetLastError();
+                // The NUL device never fails in practice, but STARTF_USESTDHANDLES wants a valid
+                // handle in every slot. Borrow this process' stdin, and the archive handle as a
+                // last resort: the frontend never reads stdin. A borrowed handle is not closed.
+                std_input = GetStdHandle(STD_INPUT_HANDLE);
+                if (std_input == nullptr || std_input == INVALID_HANDLE_VALUE) {
+                    std_input = std_output;
+                }
+                LOG_WARNING(Core, "Could not open NUL for the suyu_gfx stdin (error {}); using the "
+                                  "inherited standard handle instead",
+                            std_input_error);
+            }
+            startup_info.dwFlags |= STARTF_USESTDHANDLES;
+            startup_info.hStdInput = std_input;
+            startup_info.hStdOutput = std_output;
+            startup_info.hStdError = std_output;
+        }
+
         PROCESS_INFORMATION process_info{};
         // CreateProcessW() may write into the command line buffer, so it cannot be a temporary.
         std::wstring mutable_command_line = command_line;
@@ -487,6 +575,13 @@ struct System::Impl {
         const DWORD create_error = created != FALSE ? 0 : GetLastError();
         // Restore the handle's flag whether or not the spawn worked.
         SetHandleInformation(backing_handle, HANDLE_FLAG_INHERIT, 0);
+        // The child owns its inherited copies now; the parent's handles are not needed.
+        if (close_std_input) {
+            CloseHandle(std_input);
+        }
+        if (std_output != INVALID_HANDLE_VALUE) {
+            CloseHandle(std_output);
+        }
         if (created == FALSE) {
             LOG_ERROR(Core, "Failed to start suyu_gfx.exe (error {})", create_error);
             return nullptr;

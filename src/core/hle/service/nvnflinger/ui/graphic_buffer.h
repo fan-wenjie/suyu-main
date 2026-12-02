@@ -13,7 +13,7 @@
 #include "core/hle/service/nvnflinger/pixel_format.h"
 
 namespace Service::Nvidia::NvCore {
-class NvMap;
+class NvMapBackend;
 } // namespace Service::Nvidia::NvCore
 
 namespace Service::android {
@@ -104,12 +104,12 @@ static_assert(sizeof(NvGraphicBuffer) == 0x16C, "NvGraphicBuffer has wrong size"
 class GraphicBuffer final : public NvGraphicBuffer {
 public:
     explicit GraphicBuffer(u32 width, u32 height, PixelFormat format, u32 usage);
-    explicit GraphicBuffer(Service::Nvidia::NvCore::NvMap& nvmap,
+    explicit GraphicBuffer(Service::Nvidia::NvCore::NvMapBackend& nvmap,
                            std::shared_ptr<NvGraphicBuffer> buffer);
     ~GraphicBuffer();
 
 private:
-    Service::Nvidia::NvCore::NvMap* m_nvmap{};
+    Service::Nvidia::NvCore::NvMapBackend* m_nvmap{};
 };
 
 } // namespace Service::android

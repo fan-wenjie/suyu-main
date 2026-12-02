@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <filesystem>
 #include <type_traits>
 #include <fmt/ranges.h>
 #include "common/swap.h"
@@ -140,7 +141,21 @@ struct Filter {
 };
 
 /// Initializes the logging system. This should be the first thing called in main.
+///
+/// The file backend writes <LogDir>/suyu_log.txt by default. Two environment variables override
+/// that destination, and are read once here:
+///   SUYU_LOG_FILE  file name (an absolute path is used verbatim)
+///   SUYU_LOG_DIR   directory a relative file name is resolved against
+/// suyu_gfx.exe sets both before calling this so its log can never rotate or truncate the
+/// emulator's own log.
 void Initialize();
+
+/// Overrides the file backend's destination for the next Initialize() call.
+///
+/// This is the process-local equivalent of SUYU_LOG_FILE/SUYU_LOG_DIR, for callers that must not
+/// make correctness depend on setting the environment: suyu_gfx.exe uses it so a failed setenv()
+/// can never fall back to the emulator's suyu_log.txt. It is ignored after Initialize().
+void SetFileBackendPath(std::filesystem::path path);
 
 void Start();
 
