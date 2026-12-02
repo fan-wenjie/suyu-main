@@ -453,6 +453,22 @@ void CloseDescriptor(Common::BackingDescriptor& descriptor) noexcept {
         .count();
 }
 
+/// True when `value` (read from the wire) is representable as `SizeType`.
+///
+/// Deliberately a template: on a 64-bit host the comparison against the type's maximum is
+/// tautologically false, and clang rejects it under -Werror=type-limits. With a dependent
+/// condition the branch is discarded instead of instantiated there, while a 32-bit host still
+/// performs the check. D13 added this file to the Android build, which is where clang noticed.
+template <typename SizeType>
+[[nodiscard]] constexpr bool FitsSizeType(u64 value) noexcept {
+    if constexpr (sizeof(SizeType) < sizeof(u64)) {
+        return value <= static_cast<u64>(std::numeric_limits<SizeType>::max());
+    } else {
+        (void)value;
+        return true;
+    }
+}
+
 #if defined(MSG_NOSIGNAL)
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
@@ -792,11 +808,9 @@ private:
             ::close(received_fd);
             return false;
         }
-        if constexpr (sizeof(std::size_t) < sizeof(u64)) {
-            if (handle_payload->size > std::numeric_limits<std::size_t>::max()) {
-                ::close(received_fd);
-                return false;
-            }
+        if (!FitsSizeType<std::size_t>(handle_payload->size)) {
+            ::close(received_fd);
+            return false;
         }
 
         descriptor.native_handle = FdToHandle(received_fd);

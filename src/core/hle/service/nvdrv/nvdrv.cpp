@@ -707,7 +707,11 @@ NvResult Module::ForwardRemoteCtrlEvent(DeviceFD fd, u32 token, Ioctl command,
             // Mirrors nvhost_ctrl::IocCtrlEventRegister: re-registering a slot frees the previous
             // KEvent before creating the new one.
             ReleaseRemoteEvent(params.user_event_id);
-            EnsureRemoteEvent(params.user_event_id);
+            // Side effect only: create (or reuse) the KEvent and deliver a latched signal. The
+            // pointer is not needed here, and the explicit void() cast keeps the [[nodiscard]]
+            // contract visible on clang, which treats an ignored result as an error under
+            // -Werror=all (-Wunused-result). D13 made this file part of the Android build.
+            void(EnsureRemoteEvent(params.user_event_id));
         }
         return result;
     }
