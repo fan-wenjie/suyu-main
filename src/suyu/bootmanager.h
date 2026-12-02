@@ -203,6 +203,14 @@ public:
     /// Destroy the previous run's child_widget which should also destroy the child_window
     void ReleaseRenderTarget();
 
+    /// P6 split mode: keep the widget for input/status but create no render target or context.
+    /// suyu_gfx owns the actual presentation window.
+    void PrepareSplitGpuDisplay();
+
+    /// P6 split mode: mark the loading screen complete when the frontend GPU has started, since
+    /// OnFrameDisplayed() is never called in this process.
+    void NotifySplitGpuStarted();
+
     bool IsLoadingComplete() const;
 
     void CaptureScreenshot(const QString& screenshot_path);

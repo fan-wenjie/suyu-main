@@ -8,7 +8,10 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -69,6 +72,7 @@
 #include "hid_core/hid_core.h"
 #include "suyu/multiplayer/state.h"
 #include "suyu/util/controller_navigation.h"
+#include "video_core/gpu_backend_remote.h"
 
 // These are wrappers to avoid the calls to CreateDirectory and CreateFile because of the Windows
 static FileSys::VirtualDir VfsFilesystemCreateDirectoryWrapper(
@@ -144,6 +148,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #ifdef _WIN32
 #include <DbgHelp.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include "common/windows/timer_resolution.h"
 #endif
 #include "common/cpu_features.h"
@@ -244,6 +249,63 @@ static void InstallTerminateLogger() {
         std::abort();
     });
 }
+
+namespace {
+
+/// True when the user asked for the split GPU path. Mirrors Core::System's check: only the exact
+/// value "1" enables it, so a typo cannot silently change the launch mode.
+bool SplitGpuModeRequested() {
+    const char* const value = std::getenv("SUYU_GFX_PROCESS");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+/// True only when this process' GPU really is the remote proxy. The environment variable alone is
+/// not enough: Core::System falls back to an in-process GPU when the split launch fails, and in
+/// that case the Qt side must keep its normal renderer accessors.
+bool IsRemoteGpu(Core::System* system) {
+    return system != nullptr && VideoCore::RemoteGpuBackend::From(system->GPU()) != nullptr;
+}
+
+/// True when the frontend executable the split path needs is next to this one. Checked before
+/// skipping the Qt render target: with the executable missing, the launch is guaranteed to fall
+/// back in-process, and that fallback must still have a normal (non-headless) window.
+bool GfxProcessAvailable() {
+#ifdef _WIN32
+    return Common::FS::IsFile(Common::FS::GetExeDirectory() / L"suyu_gfx.exe");
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+/// True while a suyu_gfx.exe child of this process is alive. The parent check matters: another
+/// suyu instance may be running on the same machine.
+bool HasGfxChildProcess() {
+    const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        // Cannot tell. Reporting "alive" prevents a spurious shutdown on an API failure.
+        return true;
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    const DWORD self = ::GetCurrentProcessId();
+    bool found = false;
+    if (::Process32FirstW(snapshot, &entry) != FALSE) {
+        do {
+            if (entry.th32ParentProcessID == self &&
+                std::wstring_view{entry.szExeFile} == L"suyu_gfx.exe") {
+                found = true;
+                break;
+            }
+        } while (::Process32NextW(snapshot, &entry) != FALSE);
+    }
+    ::CloseHandle(snapshot);
+    return found;
+}
+#endif
+
+} // Anonymous namespace
 
 #ifdef _WIN32
 static void LogStackTraceFromContext(CONTEXT context) {
@@ -2131,7 +2193,19 @@ bool GMainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    if (!render_window->InitRenderTarget()) {
+    const bool split_gpu_env = SplitGpuModeRequested();
+    const bool split_gpu_requested = split_gpu_env && GfxProcessAvailable();
+    if (split_gpu_env && !split_gpu_requested) {
+        LOG_WARNING(Frontend,
+                    "SUYU_GFX_PROCESS=1 but suyu_gfx.exe was not found next to suyu.exe; using "
+                    "the in-process GPU with the normal Qt render target");
+    }
+    if (split_gpu_requested) {
+        // P6: the renderer, its swapchain and the presentation window live in suyu_gfx. Creating a
+        // Qt render target here would build a second, unused surface and (for OpenGL) a driver
+        // context this process must not own. The widget itself stays for input and the status bar.
+        render_window->PrepareSplitGpuDisplay();
+    } else if (!render_window->InitRenderTarget()) {
         return false;
     }
 
@@ -2687,7 +2761,12 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
                      .arg(QString::fromStdString(title_name), instruction_set_suffix)
                      .toStdString();
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
-    const auto gpu_vendor = system->GPU().Renderer().GetDeviceVendor();
+    // P6: in split mode the renderer lives in suyu_gfx, so this process cannot ask it for the GPU
+    // vendor; calling GPU().Renderer() would hit RemoteGpuBackend's assert. The title bar gets a
+    // local placeholder until the vendor string is forwarded over the channel.
+    const std::string gpu_vendor = IsRemoteGpu(system.get())
+                                       ? std::string{"suyu_gfx (external GPU process)"}
+                                       : system->GPU().Renderer().GetDeviceVendor();
     UpdateWindowTitle(title_name, title_version, gpu_vendor);
 
     loading_screen->Prepare(system->GetAppLoader());
@@ -2709,6 +2788,21 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
     emu_thread->start();
     LOG_WARNING(Frontend, "BootGame: emulation thread started for '{}'",
                 filename.toStdString());
+
+    if (IsRemoteGpu(system.get())) {
+        // The gfx process has created and started its GPU by now. No OnFrameDisplayed() will ever
+        // reach this process, so release the loading screen here and start watching the child.
+        render_window->NotifySplitGpuStarted();
+        StartGfxProcessWatchdog();
+    } else if (SplitGpuModeRequested() && GfxProcessAvailable()) {
+        LOG_WARNING(Frontend,
+                    "BootGame: SUYU_GFX_PROCESS=1 but the remote GPU is not active (the split "
+                    "launch fell back); the renderer is in-process with no Qt render target, so "
+                    "it runs headless");
+        // The headless fallback's renderer never calls OnFrameDisplayed either; do not leave the
+        // loading screen spinning forever.
+        render_window->NotifySplitGpuStarted();
+    }
 
     // emulation_running was already set to true above so early shutdown paths remain valid.
     if (ui->action_Fullscreen->isChecked()) {
@@ -2744,6 +2838,10 @@ void GMainWindow::BootGameFromList(const QString& filename, StartGameType with_c
 }
 
 bool GMainWindow::OnShutdownBegin() {
+    // A deliberate stop is not a frontend failure; silence the split-GPU watchdog before the
+    // child is asked to exit.
+    gfx_watchdog.stop();
+
     if (!emulation_running) {
         return false;
     }
@@ -2806,6 +2904,7 @@ void GMainWindow::OnEmulationStopTimeExpired() {
 
 void GMainWindow::OnEmulationStopped() {
     shutdown_timer.stop();
+    gfx_watchdog.stop();
 
     if (emu_thread) {
         emu_thread->disconnect();
@@ -2910,6 +3009,48 @@ void GMainWindow::ShutdownGame() {
     OnShutdownBegin();
     OnEmulationStopTimeExpired();
     OnEmulationStopped();
+}
+
+void GMainWindow::StartGfxProcessWatchdog() {
+#ifdef _WIN32
+    gfx_watchdog.stop();
+    QObject::disconnect(&gfx_watchdog, nullptr, this, nullptr);
+
+    connect(&gfx_watchdog, &QTimer::timeout, this, [this] {
+        if (!emulation_running) {
+            gfx_watchdog.stop();
+            return;
+        }
+        // A normal stop sends method 0 and reaps the child; the timer can fire during that window.
+        // Only a child that disappears while the system is still powered on is a failure. Do not
+        // gate on IsShuttingDown(): that flag is not reset between games in this build, so a second
+        // launch would silence the watchdog. IsPoweredOn() goes false before the shutdown frame is
+        // sent (System::ShutdownMainProcess), which is the ordering this check needs.
+        if (!system->IsPoweredOn()) {
+            gfx_watchdog.stop();
+            return;
+        }
+        if (HasGfxChildProcess()) {
+            return;
+        }
+
+        // The frontend owns the renderer, the window and the GPU thread. Without it the guest can
+        // keep running but nothing will ever be presented or submitted, so stopping here is the
+        // only clean outcome. This is also how a user closing the suyu_gfx window (the frontend
+        // sends method 0 and exits) brings the backend down with it.
+        gfx_watchdog.stop();
+        LOG_CRITICAL(Frontend,
+                     "suyu_gfx.exe exited while a game was running; stopping emulation");
+        if (OnShutdownBegin()) {
+            OnShutdownBeginDialog();
+        }
+    });
+    gfx_watchdog.setInterval(500);
+    gfx_watchdog.start();
+    LOG_INFO(Frontend, "Split GPU mode: watching the suyu_gfx.exe child every 500 ms");
+#else
+    LOG_WARNING(Frontend, "Split GPU watchdog is only implemented on Windows");
+#endif
 }
 
 void GMainWindow::StoreRecentFile(const QString& filename) {
@@ -5565,8 +5706,14 @@ void GMainWindow::ApplyAppMode(AppMode mode) {
             state[QStringLiteral("frame_ms")] = last_frame_ms_.load(std::memory_order_relaxed);
             state[QStringLiteral("emulation_speed")] =
                 last_emu_speed_.load(std::memory_order_relaxed);
+            // P6: the shader build notifier lives in suyu_gfx. Asking the remote proxy for it would
+            // abort, so split mode reports zero until the counters are forwarded (P7). Single
+            // process keeps the real value.
             state[QStringLiteral("shaders_building")] =
-                (emulation_running && system) ? system->GPU().ShaderNotify().ShadersBuilding() : 0;
+                (emulation_running && system && system->IsPoweredOn() &&
+                 !IsRemoteGpu(system.get()))
+                    ? system->GPU().ShaderNotify().ShadersBuilding()
+                    : 0;
             const auto recomp = Core::GetRecompLiveStats();
             state[QStringLiteral("static_backend_active")] = recomp.backend_active;
             state[QStringLiteral("static_blocks")] = static_cast<qint64>(recomp.static_blocks);
@@ -8645,8 +8792,14 @@ void GMainWindow::UpdateStatusBar() {
     last_system_fps_.store(results.system_fps, std::memory_order_relaxed);
     last_frame_ms_.store(results.frametime * 1000.0, std::memory_order_relaxed);
     last_emu_speed_.store(results.emulation_speed, std::memory_order_relaxed);
-    auto& shader_notify = system->GPU().ShaderNotify();
-    const int shaders_building = shader_notify.ShadersBuilding();
+
+    // P6: suyu_gfx owns the shader build notifier in split mode, and the proxy's ShaderNotify()
+    // is UNREACHABLE. Show no "building" badge rather than aborting the UI thread.
+    int shaders_building = 0;
+    if (!IsRemoteGpu(system.get())) {
+        auto& shader_notify = system->GPU().ShaderNotify();
+        shaders_building = shader_notify.ShadersBuilding();
+    }
 
     if (shaders_building > 0) {
         shader_building_label->setText(tr("Building: %n shader(s)", "", shaders_building));

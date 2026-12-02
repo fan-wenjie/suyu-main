@@ -28,6 +28,38 @@
 
 namespace {
 
+/**
+ * EmuWindow used by the null-window CreateGPU() overload.
+ *
+ * The renderer stack requires a `Core::Frontend::EmuWindow&`, so a process without a window (the
+ * headless `suyu_gfx` smoke test, a transport-only run, or a backend that has not been given
+ * `--window` yet) needs a minimal adapter. It advertises the already-supported Headless window
+ * system, supplies the base no-op GraphicsContext, and gives RendererBase a non-zero layout to
+ * read during construction. This is the same shape the libretro core uses (RetroEmuWindow).
+ *
+ * It lives for the process lifetime on purpose: renderers keep a reference to it, so it must
+ * outlive every backend. CreateGPU() can therefore be called repeatedly but never concurrently.
+ */
+class NullEmuWindow final : public Core::Frontend::EmuWindow {
+public:
+    NullEmuWindow() {
+        window_info.type = Core::Frontend::WindowSystemType::Headless;
+        window_info.render_surface = nullptr;
+        UpdateCurrentFramebufferLayout(1280u, 720u);
+    }
+
+    ~NullEmuWindow() override = default;
+
+    std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+        return std::make_unique<Core::Frontend::GraphicsContext>();
+    }
+
+    bool IsShown() const override {
+        // There is no window to minimise, so keep the renderer from pausing itself.
+        return true;
+    }
+};
+
 std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::Frontend::EmuWindow& emu_window, Tegra::GPU& gpu, std::unique_ptr<Core::Frontend::GraphicsContext> context) {
     auto& device_memory = gpu.Host1x().MemoryManager();
     switch (Settings::values.renderer_backend.GetValue()) {
@@ -86,6 +118,15 @@ std::unique_ptr<GpuBackend> CreateGPU(Core::Frontend::EmuWindow& emu_window,
         return nullptr;
     }
     return gpu;
+}
+
+std::unique_ptr<GpuBackend> CreateGPU(std::nullptr_t, GpuPlatform& platform,
+                                      Core::DeviceMemory& device_memory) {
+    // Function-local so that the adapter is constructed on first use and destroyed after main()
+    // has returned (i.e. after every backend and renderer that references it). The nullptr_t
+    // parameter is intentionally unnamed: it only selects this overload.
+    static NullEmuWindow headless_window;
+    return CreateGPU(headless_window, platform, device_memory);
 }
 
 std::unique_ptr<GpuBackend> CreateRemoteGPU(const std::string& channel,

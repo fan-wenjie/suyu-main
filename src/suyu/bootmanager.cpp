@@ -3,9 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <glad/glad.h>
@@ -59,6 +65,7 @@
 #include "suyu/main.h"
 #include "suyu/qt_common.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_backend_remote.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 
@@ -74,6 +81,31 @@ static bool IsOpenGLBackend(Settings::RendererBackend backend) {
            backend == Settings::RendererBackend::OpenGL_SPIRV;
 }
 
+/**
+ * Opens the per-frame benchmark CSV for the given role, or an empty stream when the hook is off.
+ *
+ * SUYU_BENCH_FRAME_LOG names a directory (the script's output directory). One row per presented
+ * frame, flushed per row so a force-killed run still leaves its samples. This deliberately does
+ * not go through Common::Log: that backend throttles one call site to 32 messages per 5 s and the
+ * default filter would drop a debug-level variant, while the ordinary log must stay unchanged.
+ */
+static std::ofstream OpenBenchFrameLog(const char* file_name) {
+    const char* const directory = std::getenv("SUYU_BENCH_FRAME_LOG");
+    if (directory == nullptr || *directory == '\0') {
+        return {};
+    }
+
+    const std::filesystem::path path = std::filesystem::path{directory} / file_name;
+    std::error_code error_code;
+    std::filesystem::create_directories(path.parent_path(), error_code);
+
+    std::ofstream file{path, std::ios::out | std::ios::trunc};
+    if (file) {
+        file << std::unitbuf << std::fixed << std::setprecision(3);
+    }
+    return file;
+}
+
 EmuThread::EmuThread(Core::System& system) : m_system{system} {}
 
 EmuThread::~EmuThread() = default;
@@ -86,15 +118,27 @@ void EmuThread::run() {
     auto& gpu = m_system.GPU();
     auto stop_token = m_stop_source.get_token();
 
+    // P6: in split mode the renderer, its window and the GPU thread all live in suyu_gfx. This
+    // process neither owns a graphics context nor starts a GPU thread, so every frontend-local GPU
+    // call below is skipped. In single-process mode `remote_gpu` is false and the original
+    // sequence runs unchanged.
+    const bool remote_gpu = VideoCore::RemoteGpuBackend::From(gpu) != nullptr;
+
     m_system.RegisterHostThread();
 
     try {
         // Main process has been loaded. Make the context current to this thread and begin GPU and
         // CPU execution.
-        gpu.ObtainContext();
+        if (remote_gpu) {
+            LOG_INFO(Frontend,
+                     "Split GPU mode: skipping ObtainContext/disk shader cache/ReleaseContext/"
+                     "Start; suyu_gfx owns them");
+        } else {
+            gpu.ObtainContext();
+        }
 
         emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-        if (Settings::values.use_disk_shader_cache.GetValue()) {
+        if (!remote_gpu && Settings::values.use_disk_shader_cache.GetValue()) {
             // Guard disk shader cache loading separately — a corrupted cache should not prevent the
             // game from booting; we simply skip it and continue without the pre-compiled shaders.
             try {
@@ -114,8 +158,10 @@ void EmuThread::run() {
         }
         emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
 
-        gpu.ReleaseContext();
-        gpu.Start();
+        if (!remote_gpu) {
+            gpu.ReleaseContext();
+            gpu.Start();
+        }
 
         m_system.GetCpuManager().OnGpuReady();
 
@@ -375,6 +421,22 @@ GRenderWindow::~GRenderWindow() {
 }
 
 void GRenderWindow::OnFrameDisplayed() {
+    // P6 benchmark hook: one row per presented frame in frames_qt.txt, only when
+    // SUYU_BENCH_FRAME_LOG names a directory (set by tools/bench_process_split.sh). Ordinary runs
+    // emit nothing and write no file.
+    static std::ofstream bench_file = OpenBenchFrameLog("frames_qt.txt");
+    static thread_local std::chrono::steady_clock::time_point last_present{};
+    static thread_local bool have_last_present = false;
+    if (bench_file) {
+        const auto now = std::chrono::steady_clock::now();
+        if (have_last_present) {
+            bench_file << std::chrono::duration<double, std::milli>(now - last_present).count()
+                       << '\n';
+        }
+        last_present = now;
+        have_last_present = true;
+    }
+
     input_subsystem->GetTas()->UpdateThread();
     const InputCommon::TasInput::TasState new_tas_state =
         std::get<0>(input_subsystem->GetTas()->GetStatus());
@@ -952,7 +1014,8 @@ void GRenderWindow::resizeEvent(QResizeEvent* event) {
 
 std::unique_ptr<Core::Frontend::GraphicsContext> GRenderWindow::CreateSharedContext() const {
 #ifdef HAS_OPENGL
-    if (IsOpenGLBackend(Settings::values.renderer_backend.GetValue())) {
+    if (IsOpenGLBackend(Settings::values.renderer_backend.GetValue()) && main_context != nullptr &&
+        child_widget != nullptr) {
         auto c = static_cast<OpenGLSharedContext*>(main_context.get());
         // Bind the shared contexts to the main surface in case the backend wants to take over
         // presentation
@@ -960,6 +1023,9 @@ std::unique_ptr<Core::Frontend::GraphicsContext> GRenderWindow::CreateSharedCont
                                                      child_widget->windowHandle());
     }
 #endif
+    // Vulkan/Null only need a context the GPU thread can Acquire()/DoneCurrent(); the base class
+    // already does that. This is also the correct answer for a P6 split-mode fallback, where no Qt
+    // render target exists but an in-process GPU may still be created headless.
     return std::make_unique<DummyContext>();
 }
 
@@ -1026,7 +1092,48 @@ void GRenderWindow::ReleaseRenderTarget() {
     main_context.reset();
 }
 
+void GRenderWindow::PrepareSplitGpuDisplay() {
+    // P6: in split mode suyu_gfx creates the presentation window and owns the swapchain. The Qt
+    // side keeps this widget (input, status bar, focus) but must not create a render surface or a
+    // driver context: doing so would be a second window nobody presents to and would drag the
+    // renderer back into this process.
+    ReleaseRenderTarget();
+
+    window_info.type = Core::Frontend::WindowSystemType::Headless;
+    window_info.display_connection = nullptr;
+    window_info.render_surface = nullptr;
+    window_info.render_surface_scale = 1.0f;
+
+    first_frame = false;
+    resize(Layout::ScreenUndocked::Width, Layout::ScreenUndocked::Height);
+    UpdateCurrentFramebufferLayout(Layout::ScreenUndocked::Width, Layout::ScreenUndocked::Height);
+    OnMinimalClientAreaChangeRequest(GetActiveConfig().min_client_area_size);
+
+    LOG_INFO(Frontend,
+             "Split GPU mode: Qt render target not created; suyu_gfx owns the presentation "
+             "window and the renderer");
+}
+
+void GRenderWindow::NotifySplitGpuStarted() {
+    // In single-process mode the first OnFrameDisplayed() from the GPU thread emits this. In split
+    // mode that callback never reaches this process, so the loading screen would wait forever.
+    // The gfx process has created and started its GPU by now, which is the closest equivalent
+    // signal the backend has.
+    if (first_frame) {
+        return;
+    }
+    first_frame = true;
+    emit FirstFrameDisplayed();
+}
+
 void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
+    if (VideoCore::RemoteGpuBackend::From(system.GPU()) != nullptr) {
+        LOG_WARNING(Frontend,
+                    "Split GPU mode: screenshots are taken by suyu_gfx; the Qt side cannot read "
+                    "the renderer, ignoring the request");
+        return;
+    }
+
     auto& renderer = system.Renderer();
 
     if (renderer.IsScreenshotPending()) {

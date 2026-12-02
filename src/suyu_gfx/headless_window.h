@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 suyu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
+//
+// DEPRECATED (P6): superseded by VideoCore::CreateGPU(nullptr, ...), which installs video_core's
+// own process-lifetime headless EmuWindow. suyu_gfx no longer includes or builds this header; it is
+// kept only as a reference for the P4/P5 delivery notes and can be deleted once no branch needs it.
 
 #pragma once
 

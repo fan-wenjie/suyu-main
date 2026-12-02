@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -35,6 +36,28 @@ class GpuPlatform;
  * @returns The backend, or nullptr if the renderer failed to initialize.
  */
 [[nodiscard]] std::unique_ptr<GpuBackend> CreateGPU(Core::Frontend::EmuWindow& emu_window,
+                                                    GpuPlatform& platform,
+                                                    Core::DeviceMemory& device_memory);
+
+/**
+ * Creates a headless GPU backend without a frontend window.
+ *
+ * This is the null-window overload of CreateGPU(). It exists for processes that run the whole GPU
+ * stack but have no window of their own, like `suyu_gfx.exe` before `--window` was added: a
+ * renderer's base class stores a `Core::Frontend::EmuWindow&`, so "no window" cannot be expressed
+ * as nullptr without an adapter.
+ *
+ * The adapter is an internal, process-lifetime headless EmuWindow (WindowSystemType::Headless,
+ * null render surface, 1280x720 layout, base no-op GraphicsContext). It is created on the first
+ * call and intentionally shared by every later call, so the returned backend must not outlive the
+ * process. At most one backend may be alive per process, which is already true for the emulator
+ * and for `suyu_gfx`.
+ *
+ * @param emu_window    Must be nullptr; the overload exists to make that explicit at the call site.
+ * @param platform      Host services; must outlive the backend.
+ * @param device_memory Guest physical memory; must outlive the backend.
+ */
+[[nodiscard]] std::unique_ptr<GpuBackend> CreateGPU(std::nullptr_t emu_window,
                                                     GpuPlatform& platform,
                                                     Core::DeviceMemory& device_memory);
 

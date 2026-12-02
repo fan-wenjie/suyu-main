@@ -528,6 +528,9 @@ private:
     void UpdateStatusButtons();
     void UpdateUISettings();
     void UpdateInputDrivers();
+    /// P6: polls for the suyu_gfx.exe child while a split-mode game runs; if it disappears, stops
+    /// emulation instead of leaving a renderer-less backend running.
+    void StartGfxProcessWatchdog();
     void HideMouseCursor();
     void ShowMouseCursor();
     void OpenURL(const QUrl& url);
@@ -578,6 +581,8 @@ private:
     GameList* game_list;
     LoadingScreen* loading_screen;
     QTimer shutdown_timer;
+    /// P6: alive while a split-mode game runs; see StartGfxProcessWatchdog().
+    QTimer gfx_watchdog;
     OverlayDialog* shutdown_dialog{};
 
     GameListPlaceholder* game_list_placeholder;

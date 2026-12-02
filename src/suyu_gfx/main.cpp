@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 suyu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// suyu_gfx -- headless GPU process.
+// suyu_gfx -- GPU process.
 //
 // The emulator backend spawns this executable with an inherited guest-memory handle and the name
 // of the GfxIpc channel that carries the control protocol. This process maps the guest backing,
-// brings up the GPU stack with a minimal headless window (RendererNull/Vulkan as configured), and
-// serves:
+// brings up the GPU stack with a headless window by default (RendererNull/Vulkan as configured), or
+// with a real Win32 presentation window when `--window` is given (P6), and serves:
 //
-//      0  Shutdown                 -- stop, release the GPU and the channel, exit 0
+//   0  Shutdown                 -- stop, release the GPU and the channel, exit 0
 //   1001  Composite                -- decode layers/fences, call GpuBackend::RequestComposite()
 //   1002  GetAppletCaptureBuffer   -- call GpuBackend::GetAppletCaptureBuffer(), reply with bytes
 //   2000  Ioctl1                   -- nvdrv device ioctl forwarding (P5 B1, B2)
@@ -16,11 +16,10 @@
 //   2002  Ioctl3                   -- same, with an inline output buffer
 //   3000  EventSignal              -- frontend -> backend KEvent bridge (P5-B4)
 //
-// Every other method is logged and ignored. There is no window, no user input, no Qt and no
-// Core::System. The nvdrv handlers in nvdrv_server.* implement B1 (constants/queries), B2 (nvmap),
-// B3 (nvhost-as-gpu address space + SMMU pinning through DeviceMemoryManager::MapRawPages) and
-// B4 (GPFIFO submission plus the nvhost-ctrl event watcher that emits method 3000). See
-// docs/p5-ioctl-bridge-status.md.
+// Every other method is logged and ignored. There is no Qt and no Core::System. The nvdrv handlers
+// in nvdrv_server.* implement B1 (constants/queries), B2 (nvmap), B3 (nvhost-as-gpu address space
+// + SMMU pinning through DeviceMemoryManager::MapRawPages) and B4 (GPFIFO submission plus the
+// nvhost-ctrl event watcher that emits method 3000). See docs/p5-ioctl-bridge-status.md.
 //
 // All frames are received by one dedicated reader thread, started before the GPU exists, so the
 // backend's first ioctls are answered during Vulkan initialisation instead of blocking on
@@ -87,13 +86,13 @@
 #include "gfx_ipc/channel.h"
 #include "gfx_ipc/frame.h"
 #include "gfx_ipc/serialize.h"
-#include "headless_window.h"
 #include "nvdrv_server.h"
 #include "protocol.h"
 #include "video_core/gpu_backend.h"
 #include "video_core/gpu_backend_remote.h"
 #include "video_core/gpu_platform.h"
 #include "video_core/video_core.h"
+#include "window.h"
 
 // The method numbers are the wire contract with the backend proxy. If the backend's copy ever
 // changes, fail the build here instead of silently dropping every frame in the field.
@@ -126,6 +125,8 @@ constexpr int kExitUsage = 2;
 constexpr int kExitChannel = 3;
 /// The inherited backing could not be imported or adopted.
 constexpr int kExitBacking = 4;
+/// A real window was requested but could not be created.
+constexpr int kExitWindow = 5;
 
 constexpr u64 kPageSize = 4096;
 constexpr u64 kMaxBackingSize = 64ull * 1024ull * 1024ull * 1024ull;
@@ -149,6 +150,7 @@ struct Options {
     bool has_backing{};
     bool has_backing_size{};
     bool has_virtual_size{};
+    bool window{};
     bool show_help{};
 };
 
@@ -157,6 +159,7 @@ void PrintUsage(std::FILE* stream) {
         stream,
         "usage: suyu_gfx.exe --gfx-channel <name> --gfx-backing <handle-as-decimal>\n"
         "                    --gfx-backing-size <bytes> --gfx-virtual-size <bytes>\n"
+        "                    [--window]\n"
         "\n"
         "  --gfx-channel <name>        GfxIpc channel name, [A-Za-z0-9_.-]{1,64}\n"
         "  --gfx-backing <decimal>     inherited Windows HANDLE / POSIX fd;\n"
@@ -166,6 +169,8 @@ void PrintUsage(std::FILE* stream) {
         "                              memory.\n"
         "  --gfx-backing-size <bytes>  page-aligned size of the guest backing mapping\n"
         "  --gfx-virtual-size <bytes>  page-aligned virtual reserve for the guest arena\n"
+        "  --window                    create a real Win32 presentation window (P6); without it\n"
+        "                              the process stays headless exactly like P4\n"
         "  --help                      show this message\n"
         "\n"
         "Environment:\n"
@@ -173,8 +178,15 @@ void PrintUsage(std::FILE* stream) {
         "      Override the renderer for this process (default: the process' Settings default).\n"
         "  SUYU_GFX_CHANNEL_ROLE=auto|server|client\n"
         "      Override the auto channel-role detection (see main.cpp).\n"
+        "  SUYU_GFX_WINDOW=1\n"
+        "      Same as --window. Temporary bridge until the backend's CreateProcess command line\n"
+        "      (src/core) passes --window; the flag is the forward-compatible contract.\n"
+        "  SUYU_BENCH_FRAME_LOG=<directory>\n"
+        "      Benchmark only: append one 'present_ms' row per presented frame to\n"
+        "      <directory>/frames_gfx.txt. Unset in normal runs.\n"
         "\n"
-        "Exit codes: 0 shutdown received, 2 usage, 3 channel/transport, 4 backing.\n");
+        "Exit codes: 0 shutdown received, 2 usage, 3 channel/transport, 4 backing,\n"
+        "            5 window creation.\n");
 }
 
 bool ParseU64Decimal(std::string_view text, u64& value) {
@@ -214,6 +226,11 @@ bool ParseOptions(int argc, char** argv, Options& options, std::string& error) {
         if (argument == "--help" || argument == "-h") {
             options.show_help = true;
             return true;
+        }
+
+        if (argument == "--window") {
+            options.window = true;
+            continue;
         }
 
         if (argument != "--gfx-channel" && argument != "--gfx-backing" &&
@@ -423,7 +440,8 @@ public:
     }
 
     void EndGameFrame() override {
-        // No PerfStats, no host frame accounting and no window in the gfx process.
+        // No PerfStats and no host frame accounting in this process. The presentation window (P6,
+        // optional) is driven entirely by the renderer's OnFrameDisplayed() callback.
     }
 
     void RegisterHostThread() override {
@@ -651,17 +669,22 @@ std::unique_ptr<Common::HostMemory> CreateBacking(const Options& options) {
 
 std::unique_ptr<Core::DeviceMemory> AdoptDeviceMemory(
     std::unique_ptr<Common::HostMemory> backing) {
-    auto device_memory = std::make_unique<Core::DeviceMemory>();
-
-    // P4 workaround: Core::DeviceMemory has no constructor that adopts an existing
-    // Common::HostMemory, and src/core is outside this task's write scope. Its `buffer` member is
-    // public, so replace the self-allocated arena with the imported one. The temporary 4 GiB
-    // allocation the constructor just made is released by the move assignment, and the imported
-    // handle is now owned by DeviceMemory. The proper P5 fix is an adopting constructor in
-    // core/device_memory.h that does this without the temporary allocation.
-    device_memory->buffer = std::move(*backing);
-    return device_memory;
+    // P6: Core::DeviceMemory now has an adopting constructor, so the imported section is handed
+    // over directly. The P4 version default-constructed DeviceMemory first (allocating a private
+    // multi-GiB arena) and replaced its public `buffer` member afterwards; this path never
+    // allocates the temporary arena at all.
+    return std::make_unique<Core::DeviceMemory>(std::move(*backing));
 }
+
+/// True for the renderers that can use the Win32 window. OpenGL needs a driver-level context that
+/// GfxWindow deliberately does not create; running it here would fail inside RendererOpenGL with a
+/// much less useful message.
+#ifdef _WIN32
+bool RendererSupportsWindow(Settings::RendererBackend backend) {
+    return backend == Settings::RendererBackend::Vulkan ||
+           backend == Settings::RendererBackend::Null;
+}
+#endif
 
 } // namespace
 
@@ -692,6 +715,40 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(options.backing_size),
                 static_cast<unsigned long long>(options.virtual_size));
     std::fflush(stdout);
+
+    // 0. Optional real presentation window. Created before the transport so a window failure exits
+    // before the backend can attach to this process (which would otherwise look like a live
+    // frontend that never answers). `--window` is the contract; SUYU_GFX_WINDOW=1 is the temporary
+    // bridge for the backend spawn site (src/core), which does not pass the flag yet.
+    const bool window_requested = options.window || SuyuGfx::WindowRequestedByEnvironment();
+    std::unique_ptr<SuyuGfx::GfxWindow> window;
+    if (window_requested) {
+#ifdef _WIN32
+        const auto renderer_backend = Settings::values.renderer_backend.GetValue();
+        if (!RendererSupportsWindow(renderer_backend)) {
+            LOG_WARNING(Frontend,
+                        "suyu_gfx: --window is not supported by the {} renderer; staying "
+                        "headless",
+                        RendererName(renderer_backend));
+        } else {
+            std::string window_error;
+            window = SuyuGfx::GfxWindow::Create(window_error);
+            if (window == nullptr) {
+                LOG_ERROR(Frontend, "suyu_gfx: failed to create the presentation window: {}",
+                          window_error);
+                return kExitWindow;
+            }
+            LOG_INFO(Frontend, "suyu_gfx: presentation window created (hwnd {})",
+                     window->NativeHandle());
+            std::printf("SUYU_GFX WINDOW mode=win32 hwnd=%p\n", window->NativeHandle());
+            std::fflush(stdout);
+        }
+#else
+        LOG_WARNING(Frontend,
+                    "suyu_gfx: --window is implemented for Win32 only; staying headless on this "
+                    "platform");
+#endif
+    }
 
     // 1. Guest memory. The backend passes the inherited host-memory handle on the command line.
     std::unique_ptr<Common::HostMemory> backing;
@@ -731,10 +788,9 @@ int main(int argc, char** argv) {
                 options.channel.c_str());
     std::fflush(stdout);
 
-    // 3. Host services, window and device memory. Declaration order is the destruction order in
-    // reverse: the GPU must die before the window, device memory and platform it references.
+    // 3. Host services and device memory. Declaration order is the destruction order in reverse:
+    // the GPU must die before the window, device memory and platform it references.
     FrontendGfxPlatform platform;
-    SuyuGfx::HeadlessWindow window;
 
     std::unique_ptr<Core::DeviceMemory> device_memory;
     try {
@@ -773,6 +829,11 @@ int main(int argc, char** argv) {
     std::atomic<VideoCore::GpuBackend*> live_gpu{nullptr};
 
     std::atomic<bool> running{true};
+    /// Set by the main thread when the presentation window is closed. The reader notices it after
+    /// the next frame (the backend usually keeps sending composites at vsync), exits cleanly, and
+    /// lets main() run the normal GPU/transport teardown. If the backend is idle and no frame
+    /// arrives, the wait below falls back to exiting the process after a short grace period.
+    std::atomic<bool> frontend_shutdown{false};
     std::atomic<int> reader_exit{kExitSuccess};
     std::mutex reader_done_mutex;
     std::condition_variable reader_done_cv;
@@ -782,7 +843,8 @@ int main(int argc, char** argv) {
         GfxIpc::FrameHeader header{};
         std::vector<u8> payload;
 
-        while (running.load(std::memory_order_acquire)) {
+        while (running.load(std::memory_order_acquire) &&
+               !frontend_shutdown.load(std::memory_order_acquire)) {
             if (!connection.channel->Receive(header, payload)) {
                 LOG_ERROR(Frontend, "suyu_gfx: Receive() failed; the backend closed the channel");
                 reader_exit.store(kExitChannel, std::memory_order_relaxed);
@@ -843,11 +905,16 @@ int main(int argc, char** argv) {
         reader_done_cv.notify_all();
     }};
 
-    // 5. GPU. CreateGPU() currently requires an EmuWindow reference; HeadlessWindow is the P4
-    // adapter for video_core's already-supported WindowSystemType::Headless path.
+    // 5. GPU. A real window uses its own EmuWindow; the headless path uses CreateGPU(nullptr),
+    // which installs video_core's internal process-lifetime headless adapter. There is no longer a
+    // suyu_gfx-side EmuWindow subclass in either case.
     std::unique_ptr<VideoCore::GpuBackend> gpu;
     try {
-        gpu = VideoCore::CreateGPU(window, platform, *device_memory);
+        if (window != nullptr) {
+            gpu = VideoCore::CreateGPU(*window, platform, *device_memory);
+        } else {
+            gpu = VideoCore::CreateGPU(nullptr, platform, *device_memory);
+        }
     } catch (const std::exception& exception) {
         LOG_ERROR(Frontend, "suyu_gfx: CreateGPU threw: {}", exception.what());
         gpu.reset();
@@ -893,12 +960,78 @@ int main(int argc, char** argv) {
     live_gpu.store(gpu.get(), std::memory_order_release);
     nvdrv_server.SetGpu(gpu.get());
 
-    // 7. Wait for the reader to finish. The only ways out are the Shutdown frame (method 0) and a
-    // transport failure, which is the same condition the old command loop used.
-    {
+    // 7. Wait for the reader to finish. The only ways out are the Shutdown frame (method 0), a
+    // transport failure, or the user closing the presentation window.
+    //
+    // Headless keeps the exact P4 behaviour: one blocking wait, no timer, no message queue. Window
+    // mode pumps the Win32 message queue while waiting so the window stays responsive and WM_CLOSE
+    // is seen promptly.
+    bool window_closed = false;
+    bool abandoned_reader = false;
+    if (window == nullptr) {
         std::unique_lock lk{reader_done_mutex};
         reader_done_cv.wait(lk, [&reader_done] { return reader_done; });
+    } else {
+        std::chrono::steady_clock::time_point close_deadline{};
+        for (;;) {
+            {
+                std::unique_lock lk{reader_done_mutex};
+                if (reader_done_cv.wait_for(lk, std::chrono::milliseconds(15),
+                                            [&reader_done] { return reader_done; })) {
+                    break;
+                }
+            }
+
+            if (!window_closed && !window->PumpMessages()) {
+                window_closed = true;
+                // Ask the reader to stop after the frame it is about to receive; at vsync that is
+                // within one frame, and the graceful join below then runs the normal teardown.
+                frontend_shutdown.store(true, std::memory_order_release);
+                close_deadline =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+
+                // The only teardown frame the P4/P5 contract knows is method 0 (backend ->
+                // frontend). Sending it back is advisory: the current backend logs an out-of-band
+                // frame and continues, while the backend-side watchdog (src/suyu/main.cpp) notices
+                // this process leaving and stops emulation. The SendFrame() mutex makes it safe
+                // while the reader is blocked in Receive().
+                LOG_INFO(Frontend,
+                         "suyu_gfx: presentation window closed; telling the backend and stopping");
+                if (!nvdrv_server.SendFrame(SuyuGfx::kMethodShutdown, std::span<const u8>{})) {
+                    LOG_WARNING(Frontend,
+                                "suyu_gfx: could not send the frontend shutdown frame");
+                }
+                std::printf("SUYU_GFX FRONTEND_CLOSE\n");
+                std::fflush(stdout);
+                continue;
+            }
+
+            if (window_closed && std::chrono::steady_clock::now() >= close_deadline) {
+                // No frame arrived to wake the reader (paused game, transport gone). Joining would
+                // block forever, so the GPU is stopped here and the process exits. The channel and
+                // the reader are reclaimed by process termination.
+                LOG_WARNING(Frontend,
+                            "suyu_gfx: the reader did not observe the window close within 1.5 s "
+                            "(no frame arrived); exiting without joining it");
+                abandoned_reader = true;
+                break;
+            }
+        }
     }
+
+    if (abandoned_reader) {
+        // The reader is still blocked inside Receive(), so touching the GPU or the device memory
+        // here would race with it. std::exit() does not unwind this stack (the locals are reclaimed
+        // by process termination), which is exactly what makes this fallback safe: print the
+        // marker, flush the log, and let the OS close the pipe and the Vulkan device.
+        live_gpu.store(nullptr, std::memory_order_release);
+        nvdrv_server.SetGpu(nullptr);
+        std::printf("SUYU_GFX EXIT code=0 reason=window-closed-unjoined\n");
+        std::fflush(stdout);
+        Common::Log::Stop();
+        std::exit(kExitSuccess);
+    }
+
     reader.join();
 
     // 8. Teardown. Stop the GPU thread before releasing the memory it reads and before the
@@ -911,6 +1044,7 @@ int main(int argc, char** argv) {
     }
     nvdrv_server.ReleaseGpuState();
     gpu.reset();
+    window.reset();
     device_memory.reset();
     connection.channel.reset();
 

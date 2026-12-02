@@ -340,6 +340,9 @@ if (Settings::values.gfx_process_mode) {
 
 ### P5 · 接 ioctl（核心阶段）
 
+> 实施状态见 `docs/p5-ioctl-bridge-status.md`：B1 已完成；B2/B3/B4 因前端缺少 guest 页表
+> 翻译（`Core::Memory` / `KProcess`）而阻塞，未硬写。
+
 **目的**：把 `Module` 的门面变成转发桩，GPU 请求真正跨进程。
 
 **改动**：
@@ -381,6 +384,12 @@ NvResult Module::Ioctl1(DeviceFD fd, Ioctl command, span<const u8> input, span<u
 ---
 
 ### P6 · 窗口与性能
+
+> **实施状态**：见 `docs/p6-window-and-performance.md`。`--window`（Win32）、
+> `CreateGPU(nullptr, ...)`、后端三处 `Renderer()/ShaderNotify()` 收口、
+> `tools/bench_process_split.sh` 已落地；`video_core` 的 `PUBLIC core` 收窄停在
+> API 层（static 库的 PRIVATE 依赖仍会进入链接行，真正解耦需要拆 core target）。
+> 核心侧剩余的 `Host1x()` 调用点与 method 0 双向握手列在该文档 §6。
 
 - 前端进程建真实窗口（`CreateProcess` 时传 `--window`，前端自己 `SDL_CreateWindow` 或 Win32）
 - 后端 Qt UI 变成控制器（不再持有渲染窗口），或改为前端窗口的子窗口
