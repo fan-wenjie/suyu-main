@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <filesystem>
 #include <type_traits>
 #include <fmt/ranges.h>
 #include "common/swap.h"
@@ -72,6 +73,17 @@ struct fmt::formatter<SwapStructT<T, U>> {
     ::Common::Log::FmtLogMessage(::Common::Log::Class::log_class, ::Common::Log::Level::Critical, \
        __FILE__, __LINE__, __func__, __VA_ARGS__)
 
+// Diagnostic counterpart of LOG_INFO that bypasses the per-call-site rate limiter in logging.cpp.
+// The ordinary LOG_* macros admit at most BurstPerWindow messages per (file, line) per window and
+// silently drop the rest, which makes them unusable for a trace whose value is that it records
+// every event. Filtering, formatting and backend writes are identical to LOG_INFO; the only
+// difference is that AdmitLogMessage() is not consulted, so no "[N repeats suppressed]" prefix is
+// ever produced. Use this only where every single occurrence matters: the log volume is now the
+// caller's responsibility.
+#define LOG_INFO_UNTHROTTLED(log_class, ...) \
+    ::Common::Log::FmtLogMessageNoThrottle(::Common::Log::Class::log_class, \
+        ::Common::Log::Level::Info, __FILE__, __LINE__, __func__, __VA_ARGS__)
+
 namespace Common::Log {
 
 /// Specifies the severity or level of detail of the log message.
@@ -101,6 +113,16 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, u
 template <typename... Args>
 void FmtLogMessage(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::format_string<Args...> format, const Args&... args) {
     FmtLogMessageImpl(log_class, log_level, filename, line_num, function, format.get(), fmt::make_format_args(args...));
+}
+
+/// Logs a message to the global logger, using fmt, without consulting the per-call-site rate limiter.
+/// The message is filtered and written exactly like FmtLogMessageImpl(), but it is never dropped and
+/// never carries a "[N repeats suppressed]" prefix. For diagnostic traces only.
+void FmtLogMessageImplNoThrottle(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args);
+
+template <typename... Args>
+void FmtLogMessageNoThrottle(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::format_string<Args...> format, const Args&... args) {
+    FmtLogMessageImplNoThrottle(log_class, log_level, filename, line_num, function, format.get(), fmt::make_format_args(args...));
 }
 
 /// Implements a log message filter which allows different log classes to have different minimum
@@ -140,7 +162,21 @@ struct Filter {
 };
 
 /// Initializes the logging system. This should be the first thing called in main.
+///
+/// The file backend writes <LogDir>/suyu_log.txt by default. Two environment variables override
+/// that destination, and are read once here:
+///   SUYU_LOG_FILE  file name (an absolute path is used verbatim)
+///   SUYU_LOG_DIR   directory a relative file name is resolved against
+/// suyu_gfx.exe sets both before calling this so its log can never rotate or truncate the
+/// emulator's own log.
 void Initialize();
+
+/// Overrides the file backend's destination for the next Initialize() call.
+///
+/// This is the process-local equivalent of SUYU_LOG_FILE/SUYU_LOG_DIR, for callers that must not
+/// make correctness depend on setting the environment: suyu_gfx.exe uses it so a failed setenv()
+/// can never fall back to the emulator's suyu_log.txt. It is ignored after Initialize().
+void SetFileBackendPath(std::filesystem::path path);
 
 void Start();
 

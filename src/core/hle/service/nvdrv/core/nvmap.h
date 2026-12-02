@@ -31,11 +31,40 @@ class Host1x;
 namespace Service::Nvidia::NvCore {
 
 class Container;
+
+/**
+ * @brief Host-side view of the nvmap handle table, as used by nvnflinger.
+ *
+ * The real nvmap implementation is NvMap. In split mode the table lives in suyu_gfx and the
+ * backend only has RemoteNvMap, a shadow used for GraphicBuffer's internal reference counting.
+ * The four operations below are emulator-internal: none of them is a guest-visible nvmap ioctl.
+ * Keeping them behind an interface is what lets BufferQueueProducer and GraphicBuffer share the
+ * same code in both modes.
+ *
+ * NvMap::Handle::Id is a u32, hence the plain u32 parameters here.
+ */
+class NvMapBackend {
+public:
+    virtual ~NvMapBackend() = default;
+
+    /// Adds an emulator-internal reference to `handle` (NvMap::DuplicateHandle).
+    virtual void DuplicateHostHandle(u32 handle, bool internal_session) = 0;
+
+    /// Pins `handle` into the GPU address space and returns its DAddr (NvMap::PinHandle).
+    virtual DAddr PinHostHandle(u32 handle, bool low_area_pin) = 0;
+
+    /// Drops one pin previously taken by PinHostHandle (NvMap::UnpinHandle).
+    virtual void UnpinHostHandle(u32 handle) = 0;
+
+    /// Drops one reference taken by DuplicateHostHandle (NvMap::FreeHandle).
+    virtual void FreeHostHandle(u32 handle, bool internal_session) = 0;
+};
+
 /**
  * @brief The nvmap core class holds the global state for nvmap and provides methods to manage
  * handles
  */
-class NvMap {
+class NvMap : public NvMapBackend {
 public:
     /**
      * @brief A handle to a contiguous block of memory in an application's address space
@@ -155,6 +184,13 @@ public:
      */
     std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session);
 
+    // NvMapBackend: the host-side operations nvnflinger's GraphicBuffer performs. Each forwards
+    // to the matching method above, so a single-process run keeps exactly one implementation.
+    void DuplicateHostHandle(u32 handle, bool internal_session) override;
+    DAddr PinHostHandle(u32 handle, bool low_area_pin) override;
+    void UnpinHostHandle(u32 handle) override;
+    void FreeHostHandle(u32 handle, bool internal_session) override;
+
     void UnmapAllHandles(NvCore::SessionId session_id);
 
 private:
@@ -186,5 +222,37 @@ private:
     bool TryRemoveHandle(const Handle& handle_description);
 
     Container& core;
+};
+
+/**
+ * @brief Split-mode stand-in for the nvmap table used by nvnflinger.
+ *
+ * In split mode the real handle table (and the Host1x/SMMU it pins into) belongs to suyu_gfx.
+ * The backend only needs to keep GraphicBuffer's reference bookkeeping from asserting or
+ * underflowing; the guest-visible nvmap ioctls are forwarded separately by Module::Ioctl1().
+ *
+ * PinHostHandle deliberately returns 0: there is no wire request that can ask the frontend's
+ * NvMap to pin a handle. The only consumer of the returned DAddr is nvdisp_disp0::Composite(),
+ * which is not reachable in split mode (see SurfaceFlinger::ComposeDisplay).
+ */
+class RemoteNvMap final : public NvMapBackend {
+public:
+    RemoteNvMap() = default;
+    ~RemoteNvMap() override = default;
+
+    void DuplicateHostHandle(u32 handle, bool internal_session) override;
+    DAddr PinHostHandle(u32 handle, bool low_area_pin) override;
+    void UnpinHostHandle(u32 handle) override;
+    void FreeHostHandle(u32 handle, bool internal_session) override;
+
+private:
+    struct Counts {
+        s32 dupes{};
+        s32 internal_dupes{};
+        s32 pins{};
+    };
+
+    std::mutex mutex;
+    ankerl::unordered_dense::map<u32, Counts> handles;
 };
 } // namespace Service::Nvidia::NvCore

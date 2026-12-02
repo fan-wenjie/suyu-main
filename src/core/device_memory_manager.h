@@ -59,6 +59,28 @@ public:
 
     void Map(DAddr address, VAddr virtual_address, size_t size, Asid asid, bool track = false);
 
+    /**
+     * Populates the device page table from physical pages the caller has already resolved.
+     *
+     * This is the split-process counterpart of Map(). In the P5 layout the gfx frontend
+     * (suyu_gfx) owns the device address space and the shared guest backing, but not the guest
+     * page table: that one lives in the emulator process behind a Core::Memory::Memory, which
+     * cannot even be constructed without a Core::System. The backend therefore walks its own
+     * page table, turns every guest page into a raw physical offset, and sends the list over the
+     * gfx_ipc wire. This entry writes exactly what Map() would have written for those pages; it
+     * never consults registered_processes.
+     *
+     * - `pages[i]` is the raw physical offset (Core::DeviceMemory::GetRawPhysicalAddr()) of the
+     *   page backing `address + i * 4096`. Every entry must be page aligned.
+     * - The guest-VA half of a Map() entry (cpu_backing_address and the continuity bookkeeping
+     *   that follows the guest address) is derived from the page list instead: a run of
+     *   physically contiguous pages yields a continuity count, so block reads keep working.
+     * - On failure nothing is written: the whole list is validated first.
+     *
+     * Map() itself is unchanged and remains the only path used by the single-process build.
+     */
+    bool MapRawPages(DAddr address, std::span<const PAddr> pages);
+
     void Unmap(DAddr address, size_t size);
 
     void TrackContinuityImpl(DAddr address, VAddr virtual_address, size_t size, Asid asid);
@@ -202,6 +224,18 @@ private:
 
     void InsertCPUBacking(size_t page_index, VAddr address, Asid asid) {
         tracked_entries[page_index].cpu_backing_address = address | (asid.id << asid_start_bit);
+    }
+
+    /// Returns the CPU-side process registered for `asid`, or nullptr when this manager has none.
+    ///
+    /// RegisterProcess() is driven by nvdrv's SMMU (the guest CPU's address space lives there), so
+    /// a DeviceMemoryManager that exists purely to translate GPU addresses has an empty
+    /// registered_processes. That is the case for the GPU process in the split-process layout
+    /// (src/suyu_gfx), where the guest CPU runs in the other process. Callers must therefore treat
+    /// a missing registration as "no CPU-side memory to notify", never as a fatal condition: the
+    /// only thing that can be absent is CPU cache maintenance, not address translation.
+    Memory::Memory* TryGetProcessMemory(Asid asid) const {
+        return asid.id < registered_processes.size() ? registered_processes[asid.id] : nullptr;
     }
 
     std::array<TranslationEntry, 4> t_slot{};

@@ -17,19 +17,19 @@ static NvGraphicBuffer GetBuffer(std::shared_ptr<NvGraphicBuffer>& buffer) {
 GraphicBuffer::GraphicBuffer(u32 width_, u32 height_, PixelFormat format_, u32 usage_)
     : NvGraphicBuffer(width_, height_, format_, usage_), m_nvmap(nullptr) {}
 
-GraphicBuffer::GraphicBuffer(Service::Nvidia::NvCore::NvMap& nvmap,
+GraphicBuffer::GraphicBuffer(Service::Nvidia::NvCore::NvMapBackend& nvmap,
                              std::shared_ptr<NvGraphicBuffer> buffer)
     : NvGraphicBuffer(GetBuffer(buffer)), m_nvmap(std::addressof(nvmap)) {
     if (this->BufferId() > 0) {
-        m_nvmap->DuplicateHandle(this->BufferId(), true);
-        m_nvmap->PinHandle(this->BufferId(), false);
+        m_nvmap->DuplicateHostHandle(this->BufferId(), true);
+        m_nvmap->PinHostHandle(this->BufferId(), false);
     }
 }
 
 GraphicBuffer::~GraphicBuffer() {
     if (m_nvmap != nullptr && this->BufferId() > 0) {
-        m_nvmap->UnpinHandle(this->BufferId());
-        m_nvmap->FreeHandle(this->BufferId(), true);
+        m_nvmap->UnpinHostHandle(this->BufferId());
+        m_nvmap->FreeHostHandle(this->BufferId(), true);
     }
 }
 

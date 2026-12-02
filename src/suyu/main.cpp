@@ -8,7 +8,10 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -69,6 +72,7 @@
 #include "hid_core/hid_core.h"
 #include "suyu/multiplayer/state.h"
 #include "suyu/util/controller_navigation.h"
+#include "video_core/gpu_backend_remote.h"
 
 // These are wrappers to avoid the calls to CreateDirectory and CreateFile because of the Windows
 static FileSys::VirtualDir VfsFilesystemCreateDirectoryWrapper(
@@ -144,6 +148,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #ifdef _WIN32
 #include <DbgHelp.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include "common/windows/timer_resolution.h"
 #endif
 #include "common/cpu_features.h"
@@ -244,6 +249,63 @@ static void InstallTerminateLogger() {
         std::abort();
     });
 }
+
+namespace {
+
+/// True when the user asked for the split GPU path. Mirrors Core::System's check: only the exact
+/// value "1" enables it, so a typo cannot silently change the launch mode.
+bool SplitGpuModeRequested() {
+    const char* const value = std::getenv("SUYU_GFX_PROCESS");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+/// True only when this process' GPU really is the remote proxy. The environment variable alone is
+/// not enough: Core::System falls back to an in-process GPU when the split launch fails, and in
+/// that case the Qt side must keep its normal renderer accessors.
+bool IsRemoteGpu(Core::System* system) {
+    return system != nullptr && VideoCore::RemoteGpuBackend::From(system->GPU()) != nullptr;
+}
+
+/// True when the frontend executable the split path needs is next to this one. Checked before
+/// skipping the Qt render target: with the executable missing, the launch is guaranteed to fall
+/// back in-process, and that fallback must still have a normal (non-headless) window.
+bool GfxProcessAvailable() {
+#ifdef _WIN32
+    return Common::FS::IsFile(Common::FS::GetExeDirectory() / L"suyu_gfx.exe");
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+/// True while a suyu_gfx.exe child of this process is alive. The parent check matters: another
+/// suyu instance may be running on the same machine.
+bool HasGfxChildProcess() {
+    const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        // Cannot tell. Reporting "alive" prevents a spurious shutdown on an API failure.
+        return true;
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    const DWORD self = ::GetCurrentProcessId();
+    bool found = false;
+    if (::Process32FirstW(snapshot, &entry) != FALSE) {
+        do {
+            if (entry.th32ParentProcessID == self &&
+                std::wstring_view{entry.szExeFile} == L"suyu_gfx.exe") {
+                found = true;
+                break;
+            }
+        } while (::Process32NextW(snapshot, &entry) != FALSE);
+    }
+    ::CloseHandle(snapshot);
+    return found;
+}
+#endif
+
+} // Anonymous namespace
 
 #ifdef _WIN32
 static void LogStackTraceFromContext(CONTEXT context) {
@@ -2103,7 +2165,13 @@ bool GMainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPa
         }
         if (auto_recomp_enabled && allow_auto_recomp && title_id != 0 &&
             !RecompiledImagesLoaded()) {
-            const QString recomp_dir = FindRecompiledImageDirFor(filename, title_id);
+            // LOCAL-ONLY: this branch's finder takes the export folder name,
+            // not a raw title id; pass the canonical 16-hex title form as an
+            // extra candidate name (upstream main has a dedicated u64 overload).
+            const QString recomp_dir =
+                FindRecompiledImageDirFor(filename, QStringLiteral("%1")
+                                                        .arg(title_id, 16, 16, QLatin1Char('0'))
+                                                        .toUpper());
             if (!recomp_dir.isEmpty()) {
                 const QString title_cache = title_cache_for(title_id);
 #ifdef _WIN32
@@ -2125,7 +2193,19 @@ bool GMainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    if (!render_window->InitRenderTarget()) {
+    const bool split_gpu_env = SplitGpuModeRequested();
+    const bool split_gpu_requested = split_gpu_env && GfxProcessAvailable();
+    if (split_gpu_env && !split_gpu_requested) {
+        LOG_WARNING(Frontend,
+                    "SUYU_GFX_PROCESS=1 but suyu_gfx.exe was not found next to suyu.exe; using "
+                    "the in-process GPU with the normal Qt render target");
+    }
+    if (split_gpu_requested) {
+        // P6: the renderer, its swapchain and the presentation window live in suyu_gfx. Creating a
+        // Qt render target here would build a second, unused surface and (for OpenGL) a driver
+        // context this process must not own. The widget itself stays for input and the status bar.
+        render_window->PrepareSplitGpuDisplay();
+    } else if (!render_window->InitRenderTarget()) {
         return false;
     }
 
@@ -2273,16 +2353,28 @@ void GMainWindow::ConfigureFilesystemProvider(const std::string& filepath) {
     // Ensure all NCAs are registered before launching the game
     const auto file = vfs->OpenFile(filepath, FileSys::OpenMode::Read);
     if (!file) {
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: cannot open '{}'; no manual provider entries "
+                    "added",
+                    filepath);
         return;
     }
 
     auto loader = Loader::GetLoader(*system, file);
     if (!loader) {
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: no loader for '{}'; no manual provider entries "
+                    "added",
+                    filepath);
         return;
     }
 
     const auto file_type = loader->GetFileType();
     if (file_type == Loader::FileType::Unknown || file_type == Loader::FileType::Error) {
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: '{}' has unsupported file type {}; no manual "
+                    "provider entries added",
+                    filepath, Loader::GetFileTypeString(file_type));
         return;
     }
 
@@ -2292,17 +2384,31 @@ void GMainWindow::ConfigureFilesystemProvider(const std::string& filepath) {
         provider->AddEntry(FileSys::TitleType::Application,
                            FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()), program_id,
                            file);
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: added NCA {:016X} ({}) from '{}' to the provider",
+                    program_id, Loader::GetFileTypeString(file_type), filepath);
     } else if (res2 == Loader::ResultStatus::Success &&
                (file_type == Loader::FileType::XCI || file_type == Loader::FileType::NSP)) {
         const auto nsp = file_type == Loader::FileType::NSP
                              ? std::make_shared<FileSys::NSP>(file)
                              : FileSys::XCI{file}.GetSecurePartitionNSP();
+        std::size_t added = 0;
         for (const auto& title : nsp->GetNCAs()) {
             for (const auto& entry : title.second) {
                 provider->AddEntry(entry.first.first, entry.first.second, title.first,
                                    entry.second->GetBaseFile());
+                ++added;
             }
         }
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: added {} entries from a {} container ('{}')",
+                    added, Loader::GetFileTypeString(file_type), filepath);
+    } else {
+        LOG_WARNING(Frontend,
+                    "ConfigureFilesystemProvider: no manual provider entries added for '{}' "
+                    "(file_type={}, ReadProgramId={})",
+                    filepath, Loader::GetFileTypeString(file_type),
+                    Loader::GetResultStatusString(res2));
     }
 }
 
@@ -2311,11 +2417,29 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
                            InputCommon::TasInput::TasBootMode tas_boot_mode) try {
     LOG_INFO(Frontend, "suyu starting...");
 
+    LOG_WARNING(Frontend,
+                "BootGame: launching '{}' (program_id={:016X}, program_index={}, "
+                "require_auto_recomp={})",
+                filename.toStdString(), params.program_id, params.program_index,
+                require_auto_recomp);
+
+    // Diagnostic escape hatch for launches where the interactive guards cannot be
+    // answered (headless CI, automated runs). Strictly opt-in: only the exact value
+    // "1" changes anything, every other value leaves the guards as they are.
+    const QByteArray skip_boot_checks_env = qgetenv("SUYU_SKIP_BOOT_CHECKS");
+    const bool skip_boot_checks = skip_boot_checks_env == QByteArrayLiteral("1");
+    if (!skip_boot_checks_env.isEmpty() && !skip_boot_checks) {
+        LOG_WARNING(Frontend,
+                    "SUYU_SKIP_BOOT_CHECKS='{}' is not '1'; boot guard checks stay enabled",
+                    skip_boot_checks_env.toStdString());
+    }
+
     // Check for keys and firmware before the loader opens the file, so a
     // missing key is reported to the player before any decryption is attempted.
     if (Loader::AppLoader_NRO::IdentifyType(
             Core::GetGameFileFromPath(vfs, filename.toStdString())) != Loader::FileType::NRO) {
-        if (!ContentManager::AreKeysPresent()) {
+        const bool keys_present = ContentManager::AreKeysPresent();
+        if (!keys_present && !skip_boot_checks) {
             QMessageBox box(QMessageBox::Warning, tr("Decryption Keys Missing"),
                             tr("suyu has no decryption keys installed.\n\n"
                                "Games need the keys dumped from your own Switch. suyu does not "
@@ -2330,14 +2454,29 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
             box.setDefaultButton(install);
             box.exec();
             if (box.clickedButton() == install) {
+                LOG_WARNING(Frontend,
+                            "BootGame early return: opening the decryption key installer for '{}'; "
+                            "this launch is cancelled",
+                            filename.toStdString());
                 QTimer::singleShot(0, this, [this] { OnInstallDecryptionKeys(); });
                 return;
             }
             if (box.clickedButton() != proceed) {
+                LOG_WARNING(Frontend,
+                            "BootGame early return: decryption keys are missing and the user did "
+                            "not choose Continue for '{}'",
+                            filename.toStdString());
                 return;
             }
         }
-        if (!CheckFirmwarePresence()) {
+        if (!keys_present && skip_boot_checks) {
+            LOG_WARNING(Frontend,
+                        "Decryption keys are missing, but the key guard was skipped by "
+                        "SUYU_SKIP_BOOT_CHECKS=1; continuing to launch '{}'",
+                        filename.toStdString());
+        }
+        const bool firmware_present = CheckFirmwarePresence();
+        if (!firmware_present && !skip_boot_checks) {
             const auto response = QMessageBox::question(
                 this, tr("Firmware Not Found"),
                 tr("Nintendo Switch firmware was not detected for this launch.\n\n"
@@ -2345,9 +2484,24 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
                    "Choose Continue to attempt launch anyway, or Cancel to stop."),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
             if (response != QMessageBox::Yes) {
+                LOG_WARNING(Frontend,
+                            "BootGame early return: firmware was not detected and the user chose "
+                            "Cancel for '{}'",
+                            filename.toStdString());
                 return;
             }
         }
+        if (!firmware_present && skip_boot_checks) {
+            LOG_WARNING(Frontend,
+                        "Firmware was not detected for '{}', but the firmware guard was skipped by "
+                        "SUYU_SKIP_BOOT_CHECKS=1; continuing to launch",
+                        filename.toStdString());
+        }
+
+        LOG_WARNING(Frontend,
+                    "Boot guard checks finished: keys_present={} firmware_present={} "
+                    "skipped_by_suyu_skip_boot_checks={}",
+                    keys_present, firmware_present, skip_boot_checks);
     }
 
     if (params.program_id == 0 ||
@@ -2364,9 +2518,26 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
 
     last_filename_booted = filename;
 
+    LOG_WARNING(Frontend, "BootGame: configuring the filesystem provider for '{}'",
+                filename.toStdString());
     ConfigureFilesystemProvider(filename.toStdString());
+    LOG_WARNING(Frontend, "BootGame: filesystem provider configured for '{}'",
+                filename.toStdString());
     const auto v_file = Core::GetGameFileFromPath(vfs, filename.toUtf8().constData());
     const auto loader = Loader::GetLoader(*system, v_file, params.program_id, params.program_index);
+    if (loader == nullptr) {
+        LOG_WARNING(Frontend,
+                    "BootGame: Loader::GetLoader returned null for '{}' (program_id={:016X}, "
+                    "program_index={}); the loader reports the concrete error below",
+                    filename.toStdString(), params.program_id, params.program_index);
+    } else {
+        u64 loader_program_id = 0;
+        const auto loader_id_status = loader->ReadProgramId(loader_program_id);
+        LOG_WARNING(Frontend,
+                    "BootGame: loader created; file_type={} program_id={:016X} (ReadProgramId={})",
+                    Loader::GetFileTypeString(loader->GetFileType()), loader_program_id,
+                    Loader::GetResultStatusString(loader_id_status));
+    }
 
     // The CPU backend is selected while LoadROM creates the application
     // process, so choose the title's verified AOT image before that call. This
@@ -2386,9 +2557,13 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
         }
 
         QString recomp_dir = QString::fromLocal8Bit(qgetenv("SUYU_RECOMP_DIR"));
+        const bool recomp_dir_from_env = !recomp_dir.isEmpty();
         if (recomp_dir.isEmpty()) {
             recomp_dir = FindRecompiledImageDirFor(filename, game_name);
         }
+        LOG_WARNING(Frontend, "BootGame: AOT image directory={} (source={})",
+                    recomp_dir.isEmpty() ? std::string{"<none>"} : recomp_dir.toStdString(),
+                    recomp_dir_from_env ? "SUYU_RECOMP_DIR" : "auto-discovery");
 
         // Images are process-specific. Leaving the previous game's dispatcher
         // installed would make the next title enter ArmRecomp only to fail its
@@ -2407,8 +2582,8 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
             }
         }
     } else {
-        LOG_INFO(Frontend, "Using manually selected recompiled images for '{}'",
-                 filename.toStdString());
+        LOG_WARNING(Frontend, "Using manually selected recompiled images for '{}'",
+                    filename.toStdString());
     }
 
     if (loader != nullptr && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success &&
@@ -2438,6 +2613,8 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
             .purpose = Service::AM::Frontend::UserSelectionPurpose::General,
         };
         if (SelectAndSetCurrentUser(parameters) == false) {
+            LOG_WARNING(Frontend, "BootGame early return: no user profile was selected for '{}'",
+                        filename.toStdString());
             return;
         }
     }
@@ -2463,10 +2640,20 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
     // with recursive directory scans while the launch path is initializing.
     game_list->CancelPopulate();
 
+    LOG_WARNING(Frontend,
+                "BootGame: calling LoadROM (title_id={:016X}, normal_launch={}, "
+                "require_auto_recomp={})",
+                title_id, type == StartGameType::Normal, require_auto_recomp);
     if (!LoadROM(filename, params, title_id, type == StartGameType::Normal,
                  require_auto_recomp)) {
+        LOG_WARNING(Frontend,
+                    "BootGame early return: LoadROM() failed for '{}'; the concrete loader error "
+                    "is reported above",
+                    filename.toStdString());
         return;
     }
+    LOG_WARNING(Frontend, "BootGame: LoadROM succeeded (file_type={})",
+                Loader::GetFileTypeString(system->GetAppLoader().GetFileType()));
 
     system->SetShuttingDown(false);
     game_list->setDisabled(true);
@@ -2574,7 +2761,12 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
                      .arg(QString::fromStdString(title_name), instruction_set_suffix)
                      .toStdString();
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
-    const auto gpu_vendor = system->GPU().Renderer().GetDeviceVendor();
+    // P6: in split mode the renderer lives in suyu_gfx, so this process cannot ask it for the GPU
+    // vendor; calling GPU().Renderer() would hit RemoteGpuBackend's assert. The title bar gets a
+    // local placeholder until the vendor string is forwarded over the channel.
+    const std::string gpu_vendor = IsRemoteGpu(system.get())
+                                       ? std::string{"suyu_gfx (external GPU process)"}
+                                       : system->GPU().Renderer().GetDeviceVendor();
     UpdateWindowTitle(title_name, title_version, gpu_vendor);
 
     loading_screen->Prepare(system->GetAppLoader());
@@ -2591,7 +2783,26 @@ void GMainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletP
     input_subsystem->GetTas()->BeginBootSession(tas_boot_mode);
 
     // Start emulation only after the loading UI and failure handlers are fully armed.
+    LOG_WARNING(Frontend, "BootGame: starting the emulation thread for '{}'",
+                filename.toStdString());
     emu_thread->start();
+    LOG_WARNING(Frontend, "BootGame: emulation thread started for '{}'",
+                filename.toStdString());
+
+    if (IsRemoteGpu(system.get())) {
+        // The gfx process has created and started its GPU by now. No OnFrameDisplayed() will ever
+        // reach this process, so release the loading screen here and start watching the child.
+        render_window->NotifySplitGpuStarted();
+        StartGfxProcessWatchdog();
+    } else if (SplitGpuModeRequested() && GfxProcessAvailable()) {
+        LOG_WARNING(Frontend,
+                    "BootGame: SUYU_GFX_PROCESS=1 but the remote GPU is not active (the split "
+                    "launch fell back); the renderer is in-process with no Qt render target, so "
+                    "it runs headless");
+        // The headless fallback's renderer never calls OnFrameDisplayed either; do not leave the
+        // loading screen spinning forever.
+        render_window->NotifySplitGpuStarted();
+    }
 
     // emulation_running was already set to true above so early shutdown paths remain valid.
     if (ui->action_Fullscreen->isChecked()) {
@@ -2627,6 +2838,10 @@ void GMainWindow::BootGameFromList(const QString& filename, StartGameType with_c
 }
 
 bool GMainWindow::OnShutdownBegin() {
+    // A deliberate stop is not a frontend failure; silence the split-GPU watchdog before the
+    // child is asked to exit.
+    gfx_watchdog.stop();
+
     if (!emulation_running) {
         return false;
     }
@@ -2646,8 +2861,8 @@ bool GMainWindow::OnShutdownBegin() {
 
     system->SetShuttingDown(true);
     discord_rpc->Pause();
-
     RequestGameExit();
+
     emu_thread->disconnect();
     emu_thread->SetRunning(true);
 
@@ -2663,6 +2878,7 @@ bool GMainWindow::OnShutdownBegin() {
 
     shutdown_timer.setSingleShot(true);
     shutdown_timer.start(shutdown_time);
+
     connect(&shutdown_timer, &QTimer::timeout, this, &GMainWindow::OnEmulationStopTimeExpired);
     connect(emu_thread.get(), &QThread::finished, this, &GMainWindow::OnEmulationStopped);
 
@@ -2688,6 +2904,8 @@ void GMainWindow::OnEmulationStopTimeExpired() {
 
 void GMainWindow::OnEmulationStopped() {
     shutdown_timer.stop();
+    gfx_watchdog.stop();
+
     if (emu_thread) {
         emu_thread->disconnect();
         emu_thread->wait();
@@ -2737,9 +2955,11 @@ void GMainWindow::OnEmulationStopped() {
     } else if (current_mode_ == AppMode::Programmer && programmer_env_) {
         programmer_env_->show();
     }
+
     tas_label->clear();
     input_subsystem->GetTas()->Stop();
     OnTasStateChanged();
+
     render_window->FinalizeCamera();
 
     system->GetFrontendAppletHolder().SetCurrentAppletId(Service::AM::AppletId::None);
@@ -2774,7 +2994,9 @@ void GMainWindow::OnEmulationStopped() {
     game_list->setEnabled(true);
 
     Settings::RestoreGlobalState(system->IsPoweredOn());
+
     system->HIDCore().ReloadInputDevices();
+
     UpdateStatusButtons();
 }
 
@@ -2787,6 +3009,48 @@ void GMainWindow::ShutdownGame() {
     OnShutdownBegin();
     OnEmulationStopTimeExpired();
     OnEmulationStopped();
+}
+
+void GMainWindow::StartGfxProcessWatchdog() {
+#ifdef _WIN32
+    gfx_watchdog.stop();
+    QObject::disconnect(&gfx_watchdog, nullptr, this, nullptr);
+
+    connect(&gfx_watchdog, &QTimer::timeout, this, [this] {
+        if (!emulation_running) {
+            gfx_watchdog.stop();
+            return;
+        }
+        // A normal stop sends method 0 and reaps the child; the timer can fire during that window.
+        // Only a child that disappears while the system is still powered on is a failure. Do not
+        // gate on IsShuttingDown(): that flag is not reset between games in this build, so a second
+        // launch would silence the watchdog. IsPoweredOn() goes false before the shutdown frame is
+        // sent (System::ShutdownMainProcess), which is the ordering this check needs.
+        if (!system->IsPoweredOn()) {
+            gfx_watchdog.stop();
+            return;
+        }
+        if (HasGfxChildProcess()) {
+            return;
+        }
+
+        // The frontend owns the renderer, the window and the GPU thread. Without it the guest can
+        // keep running but nothing will ever be presented or submitted, so stopping here is the
+        // only clean outcome. This is also how a user closing the suyu_gfx window (the frontend
+        // sends method 0 and exits) brings the backend down with it.
+        gfx_watchdog.stop();
+        LOG_CRITICAL(Frontend,
+                     "suyu_gfx.exe exited while a game was running; stopping emulation");
+        if (OnShutdownBegin()) {
+            OnShutdownBeginDialog();
+        }
+    });
+    gfx_watchdog.setInterval(500);
+    gfx_watchdog.start();
+    LOG_INFO(Frontend, "Split GPU mode: watching the suyu_gfx.exe child every 500 ms");
+#else
+    LOG_WARNING(Frontend, "Split GPU watchdog is only implemented on Windows");
+#endif
 }
 
 void GMainWindow::StoreRecentFile(const QString& filename) {
@@ -4101,8 +4365,10 @@ void GMainWindow::OnPauseContinueGame() {
 void GMainWindow::OnStopGame() {
     if (ConfirmShutdownGame()) {
         play_time_manager->Stop();
+
         // Update game list to show new play time
         game_list->PopulateAsync(UISettings::values.game_dirs);
+
         if (OnShutdownBegin()) {
             OnShutdownBeginDialog();
         } else {
@@ -5440,8 +5706,14 @@ void GMainWindow::ApplyAppMode(AppMode mode) {
             state[QStringLiteral("frame_ms")] = last_frame_ms_.load(std::memory_order_relaxed);
             state[QStringLiteral("emulation_speed")] =
                 last_emu_speed_.load(std::memory_order_relaxed);
+            // P6: the shader build notifier lives in suyu_gfx. Asking the remote proxy for it would
+            // abort, so split mode reports zero until the counters are forwarded (P7). Single
+            // process keeps the real value.
             state[QStringLiteral("shaders_building")] =
-                (emulation_running && system) ? system->GPU().ShaderNotify().ShadersBuilding() : 0;
+                (emulation_running && system && system->IsPoweredOn() &&
+                 !IsRemoteGpu(system.get()))
+                    ? system->GPU().ShaderNotify().ShadersBuilding()
+                    : 0;
             const auto recomp = Core::GetRecompLiveStats();
             state[QStringLiteral("static_backend_active")] = recomp.backend_active;
             state[QStringLiteral("static_blocks")] = static_cast<qint64>(recomp.static_blocks);
@@ -7132,6 +7404,38 @@ std::vector<QLibrary*> loaded_images;
 std::vector<RecompImage> loaded_records;
 std::vector<PendingRecompImageBinding> pending_image_bindings;
 std::size_t pending_image_binding_count{};
+// LOCAL-ONLY: the merge dropped these file-scope constants; they are used by
+// LoadRecompiledImagesFrom below (upstream main keeps them at the same scope).
+constexpr unsigned CurrentRecompImageAbi = 5;
+// ABI 6 is ABI 5 plus the FM1 page-table fast path; exports produce it unless
+// SUYU_AOT_FASTMEM=0. A bundle is one ABI or the other, never mixed.
+constexpr unsigned FastmemRecompImageAbi = 6;
+
+// LOCAL-ONLY: compact sorted view of loaded_records for the dispatch hot path
+// (restored from 59579637fe, "frontend: compact, per-thread module dispatch",
+// which this branch's scrambled lambda was derived from).
+struct OwnerEntry {
+    u64 base;
+    Core::RecompLookupFn lookup;
+    int record;
+};
+std::array<OwnerEntry, 16> owner_entries{};
+int owner_count = 0;
+
+void RebuildOwnerTable() {
+    int n = 0;
+    for (size_t k = 0; k < loaded_records.size() && n < static_cast<int>(owner_entries.size());
+         ++k) {
+        const auto& r = loaded_records[k];
+        if (r.base == 0 || !r.lookup) {
+            continue;
+        }
+        owner_entries[n++] = OwnerEntry{r.base, r.lookup, static_cast<int>(k)};
+    }
+    std::sort(owner_entries.begin(), owner_entries.begin() + n,
+              [](const OwnerEntry& a, const OwnerEntry& b) { return a.base < b.base; });
+    owner_count = n;
+}
 } // Anonymous namespace
 
 void GMainWindow::UnloadRecompiledImages() {
@@ -7145,6 +7449,8 @@ void GMainWindow::UnloadRecompiledImages() {
     loaded_records.clear();
     pending_image_bindings.clear();
     pending_image_binding_count = 0;
+    // LOCAL-ONLY: keep the dispatch owner table in sync with the unload.
+    owner_count = 0;
 }
 
 bool GMainWindow::RecompiledImagesLoaded() const {
@@ -7644,6 +7950,10 @@ int GMainWindow::LoadRecompiledImagesFrom(const QString& dir, bool require_curre
                      "Build-ID matched recompiled image '{}' for module '{}' (#{}) at {:#x}",
                      pending.image->name, pending.module_name, pending.index, pending.base);
         }
+        // LOCAL-ONLY: bases only become known here, at batch completion, so the
+        // dispatch owner table is rebuilt now (this branch's merge lost the
+        // rebuild hook along with the table itself).
+        RebuildOwnerTable();
         pending_image_bindings.clear();
         pending_image_binding_count = 0;
         return true;
@@ -7659,37 +7969,24 @@ int GMainWindow::LoadRecompiledImagesFrom(const QString& dir, bool require_curre
     // function pointer is required here, so the table has to be reached via
     // a namespace-scope static rather than a capture.
     static const auto chained = [](u64 pc) -> Core::RecompBlockFn {
-        // Most block boundaries stay inside the module that owned the previous
-        // one, so remember which that was and try it before scanning. The scan
-        // itself is short - nine images at most - but it runs tens of millions
-        // of times a second, and each iteration touches a separate record.
-        //
-        // A plain int, not thread-local: an aligned int cannot tear, and being
-        // wrong is harmless. A wrong image's lookup returns null (its index is
-        // bounds-checked against its own address range) and the full scan below
-        // runs anyway, so the worst case is one wasted call. That is what makes
-        // this safe to share across threads where a (pc, fn) cache was not.
-        // Per-thread, not shared. The CPU threads are usually in different
-        // modules, so a single shared hint has them overwriting each other's and
-        // the fast path misses for everyone.
+        // LOCAL-ONLY: restored from 59579637fe (this branch's own coherent
+        // version). The scrambled merge text referenced newer-era fields
+        // (idx/run_slice/RecordMiss) that this branch's RecompImage and core
+        // ABI do not have.
         thread_local int hint = -1;
         const int n = owner_count;
         if (hint >= 0 && hint < n && owner_entries[hint].base <= pc) {
-            const auto& e = owner_entries[hint];
-            if (pc >= e.idx_lo && pc <= e.idx_hi && ((pc - e.idx_lo) & 3) == 0) {
-                // The index covers every 4-byte slot in the module's range and
-                // holds null where no block starts, so a null here means the
-                // same thing the call would have returned.
-                if (auto* block = e.idx[(pc - e.idx_lo) >> 2]) {
-                    return e.run_slice ? e.run_slice : block;
-                }
-            } else if (auto* block = e.lookup(pc)) {
-                return e.run_slice ? e.run_slice : block;
+            if (auto* block = owner_entries[hint].lookup(pc)) {
+                return block;
             }
         }
-        if (owner) {
-            if (auto* block = owner->lookup(pc)) {
-                return block;
+
+        // Entries are sorted by base, so the owner is the last one at or below
+        // pc and the scan can stop at the first entry above it.
+        int owner_slot = -1;
+        for (int k = 0; k < n; ++k) {
+            if (owner_entries[k].base > pc) {
+                break;
             }
             owner_slot = k;
         }
@@ -7697,43 +7994,17 @@ int GMainWindow::LoadRecompiledImagesFrom(const QString& dir, bool require_curre
             owner_slot >= 0 ? &loaded_records[owner_entries[owner_slot].record] : nullptr;
         if (owner) {
             // Absolute PC, not owner-relative: recomp_image_lookup subtracts
-            // g_module_base itself (arm64_to_c.h:2316). Passing an already
-            // relative PC subtracted the base twice, underflowed, and missed
-            // every single time - which is why the AOT path executed zero
-            // blocks and silently ran everything on the JIT instead.
-            const auto& e = owner_entries[owner_slot];
-            Core::RecompBlockFn block = nullptr;
-            if (pc >= e.idx_lo && pc <= e.idx_hi && ((pc - e.idx_lo) & 3) == 0) {
-                block = e.idx[(pc - e.idx_lo) >> 2];
-            } else {
-                block = e.lookup(pc);
-            }
-            if (block) {
+            // g_module_base itself (arm64_to_c.h). Passing an already-relative
+            // PC subtracted the base twice and missed every time.
+            if (auto* block = owner_entries[owner_slot].lookup(pc)) {
                 hint = owner_slot;
-                return e.run_slice ? e.run_slice : block;
-            }
-            // An owner was found and simply had no block at that offset. That is
-            // an ordinary uncovered-code miss and the JIT handles it. Saying "no
-            // owning image" here, as this used to, sends you looking for a
-            // module-mapping bug when there is none.
-            if (!miss_record_dir.empty()) {
-                RecordMiss(owner->name, pc - owner->base);
+                return block;
             }
             LOG_DEBUG(Frontend,
                       "recomp dispatch: {} has no block at +{:#x} (pc={:#x}); using JIT",
                       owner->name, pc - owner->base, pc);
             return nullptr;
         }
-        // No owning image and no owner-relative hit above: this used to fall
-        // back to asking every image at the raw PC, which silently ran
-        // whichever module happened to have a block at that offset - masking
-        // real emitter bugs as wrong-module execution instead of a clean
-        // error (this is exactly how one such bug went undetected). Log
-        // loudly instead of guessing.
-        // Genuinely no image claims an address below this PC. That means a
-        // module the exporter never produced an image for - which is expected
-        // when a title has more modules than the ExeFS had NSOs - so the JIT
-        // takes it. Rate-limited: at block granularity this fires constantly.
         static std::atomic<int> unowned_reports{0};
         if (unowned_reports.fetch_add(1, std::memory_order_relaxed) < 16) {
             LOG_WARNING(Frontend,
@@ -7742,17 +8013,11 @@ int GMainWindow::LoadRecompiledImagesFrom(const QString& dir, bool require_curre
         }
         return nullptr;
     };
-    miss_record_dir = qEnvironmentVariable("SUYU_RECOMP_RECORD_MISSES").toStdString();
-    LOG_INFO(Frontend, "recomp miss recording: {}",
-             miss_record_dir.empty() ? std::string{"off"} : miss_record_dir);
+    // LOCAL-ONLY: this branch's RecompImage has no run_slice/get_index (older
+    // core ABI); the newer-era miss-recording and long-slice blocks that
+    // accompanied the scrambled dispatch are not applicable. Long slices off.
     Core::SetRecompLookup(+chained);
-    const bool long_slices = std::all_of(
-        loaded_records.cbegin(), loaded_records.cend(), [](const RecompImage& image) {
-            return image.image_abi >= 4 && image.run_slice != nullptr;
-        });
-    Core::SetRecompLongSlices(long_slices);
-    LOG_INFO(Frontend, "Recompiled module-local slices: {}",
-             long_slices ? "4096 blocks" : "legacy 32-block chains");
+    Core::SetRecompLongSlices(false);
     bool guard_ready = !loaded_records.empty();
     for (const auto& image : loaded_records) {
         if (!image.guard_v2 || image.guard_v2(0) != 2) guard_ready = false;
@@ -8527,8 +8792,14 @@ void GMainWindow::UpdateStatusBar() {
     last_system_fps_.store(results.system_fps, std::memory_order_relaxed);
     last_frame_ms_.store(results.frametime * 1000.0, std::memory_order_relaxed);
     last_emu_speed_.store(results.emulation_speed, std::memory_order_relaxed);
-    auto& shader_notify = system->GPU().ShaderNotify();
-    const int shaders_building = shader_notify.ShadersBuilding();
+
+    // P6: suyu_gfx owns the shader build notifier in split mode, and the proxy's ShaderNotify()
+    // is UNREACHABLE. Show no "building" badge rather than aborting the UI thread.
+    int shaders_building = 0;
+    if (!IsRemoteGpu(system.get())) {
+        auto& shader_notify = system->GPU().ShaderNotify();
+        shaders_building = shader_notify.ShadersBuilding();
+    }
 
     if (shaders_building > 0) {
         shader_building_label->setText(tr("Building: %n shader(s)", "", shaders_building));
@@ -8691,14 +8962,25 @@ void GMainWindow::OnCheckFirmwareDecryption() {
 bool GMainWindow::CheckFirmwarePresence() {
     auto bis_system = system->GetFileSystemController().GetSystemNANDContents();
     if (!bis_system) {
+        LOG_WARNING(Frontend, "Firmware presence: the system NAND content provider is null");
         return false;
     }
 
     // Accept firmware as valid if ANY known system applet NCA is present.
     // OR logic here avoids false negatives when only some firmware files were installed.
+    // Each probe logs both links of the chain: whether a CNMT was registered for the title
+    // (cnmt=absent means the registered cache never parsed that title's metadata) and whether
+    // the program NCA its metadata points at was found on disk.
     const auto has_nca = [&](Service::AM::AppletProgramId id) {
-        return bis_system->GetEntry(static_cast<u64>(id),
-                                    FileSys::ContentRecordType::Program) != nullptr;
+        const auto title_id = static_cast<u64>(id);
+        const auto cnmt_version = bis_system->GetEntryVersion(title_id);
+        const bool program_found =
+            bis_system->GetEntry(title_id, FileSys::ContentRecordType::Program) != nullptr;
+        LOG_WARNING(Frontend, "Firmware presence: applet {:016X} cnmt={} program_nca={}", title_id,
+                    cnmt_version.has_value() ? fmt::format("v{}", *cnmt_version)
+                                             : std::string{"absent"},
+                    program_found);
+        return program_found;
     };
     return has_nca(Service::AM::AppletProgramId::QLaunch) ||
            has_nca(Service::AM::AppletProgramId::MiiEdit) ||
@@ -8788,6 +9070,41 @@ bool GMainWindow::SelectRomFSDumpTarget(const FileSys::ContentProvider& installe
     return true;
 }
 
+namespace {
+
+// Set by main() once SUYU_TEST_EXIT_AFTER_MS armed the auto-exit hook. The probe lines in
+// GMainWindow::closeEvent are gated on it, so a run without the variable logs exactly what it
+// logged before the hook existed.
+bool g_auto_exit_armed = false;
+
+// The window a running game draws into is a GRenderWindow. In single-window mode it is a child
+// widget of the main window; in multi-window mode ToggleWindowMode() reparents it with
+// setParent(nullptr), which turns it into a top-level widget. findChild() only finds the first
+// case, so fall back to the top-level widget list for the second.
+GRenderWindow* FindRenderWindow(GMainWindow& main_window) {
+    if (auto* child = main_window.findChild<GRenderWindow*>()) {
+        return child;
+    }
+    for (QWidget* widget : QApplication::topLevelWidgets()) {
+        if (auto* render_window = qobject_cast<GRenderWindow*>(widget)) {
+            return render_window;
+        }
+    }
+    return nullptr;
+}
+
+// emulation_running is private to GMainWindow, and the auto-exit hook lives in main(), which is
+// neither a member nor a friend, so it cannot read the flag directly. UpdateMenuState() copies
+// the flag into action_Stop's enabled state on every start and stop, and that action is the
+// user-facing "stop the game" command, so its state is both the same value and the same
+// affordance phase 1 has to reproduce.
+bool IsEmulationRunning(const GMainWindow& window) {
+    const QAction* stop_action = window.findChild<QAction*>(QStringLiteral("action_Stop"));
+    return stop_action != nullptr && stop_action->isEnabled();
+}
+
+} // namespace
+
 bool GMainWindow::ConfirmClose() {
     if (emu_thread == nullptr ||
         UISettings::values.confirm_before_stopping.GetValue() == ConfirmStop::Ask_Never) {
@@ -8802,7 +9119,21 @@ bool GMainWindow::ConfirmClose() {
 }
 
 void GMainWindow::closeEvent(QCloseEvent* event) {
+    // Diagnostic only, and only while the auto-exit hook is armed: this line is what tells a
+    // hook run apart "close() never delivered a QCloseEvent" from "closeEvent ran and stopped
+    // somewhere below".
+    if (g_auto_exit_armed) {
+        LOG_WARNING(Frontend,
+                    "[auto-exit] GMainWindow::closeEvent: enter (visible={}, emu_thread={}, "
+                    "emulation_running={})",
+                    isVisible(), emu_thread != nullptr, emulation_running);
+    }
+
     if (!ConfirmClose()) {
+        if (g_auto_exit_armed) {
+            LOG_WARNING(Frontend,
+                        "[auto-exit] GMainWindow::closeEvent: ConfirmClose() refused the close");
+        }
         event->ignore();
         return;
     }
@@ -8830,6 +9161,11 @@ void GMainWindow::closeEvent(QCloseEvent* event) {
     system->GetRoomNetwork().Shutdown();
 
     QWidget::closeEvent(event);
+
+    if (g_auto_exit_armed) {
+        LOG_WARNING(Frontend, "[auto-exit] GMainWindow::closeEvent: returning (accepted={})",
+                    event->isAccepted());
+    }
 }
 
 static bool IsSingleFileDropEvent(const QMimeData* mime) {
@@ -9433,6 +9769,35 @@ static void SetHighDPIAttributes() {
 #endif
 }
 
+// Test-only escape hatch used by the shutdown acceptance runs: SUYU_TEST_EXIT_AFTER_MS.
+// Read in the same style as SUYU_SKIP_BOOT_CHECKS in BootGame - one qgetenv(), one
+// explicit validity check, one warning for a value that is set but unusable - and
+// returns std::nullopt whenever the hook is not requested, so the caller schedules
+// nothing at all and unmodified startup stays exactly as it was.
+static std::optional<int> ParseAutoExitAfterMs() {
+    const QByteArray auto_exit_env = qgetenv("SUYU_TEST_EXIT_AFTER_MS");
+    if (auto_exit_env.isEmpty()) {
+        return std::nullopt;
+    }
+
+    bool ok = false;
+    const int after_ms = auto_exit_env.toInt(&ok);
+    if (!ok) {
+        LOG_WARNING(Frontend,
+                    "SUYU_TEST_EXIT_AFTER_MS='{}' is not an integer; auto-exit hook disabled",
+                    auto_exit_env.toStdString());
+        return std::nullopt;
+    }
+
+    // Zero or a negative number is a deliberate "hook off" value, not a typo, so it
+    // stays silent; only a value that cannot be parsed at all is worth a warning.
+    if (after_ms <= 0) {
+        return std::nullopt;
+    }
+
+    return after_ms;
+}
+
 int main(int argc, char* argv[]) {
     // Packaging-only check: run the real frontend without optional onboarding.
     // The harness supplies an isolated settings directory, so this cannot mark
@@ -9654,7 +10019,110 @@ int main(int argc, char* argv[]) {
         });
     }
 
+    // Test-only auto-exit hook: SUYU_TEST_EXIT_AFTER_MS, driven in two phases.
+    //
+    // Phase 1 (at T) stops a running game through the path a player actually takes, instead of
+    // guessing at main_window.close():
+    //   * multi-window mode: GRenderWindow::close() is the X on the game window, i.e.
+    //     GRenderWindow::closeEvent() -> Closed() -> GMainWindow::OnStopGame() -> ShutdownGame();
+    //   * single-window mode: the game is drawn by a child widget inside the main window and has
+    //     no X of its own, so the same slot is reached by emitting the same Closed() signal.
+    //     QWidget::close() only delivers a QCloseEvent to a top-level widget, so calling it on
+    //     that child would return true and do nothing - the exact "returns true, nothing happens"
+    //     failure this hook must not repeat;
+    //   * no game running: close the main window, the path already verified to exit in <8 s.
+    // Every route ends in GMainWindow::ShutdownGame() -> EmuThread::run() ->
+    // System::ShutdownMainProcess(), which tears down the GPU, nvdrv and the kernel in order.
+    //
+    // Phase 2 (T + 3000 ms) then closes the main window so the event loop returns and main()
+    // reaches the destructors; it exists to produce the "event loop returned" anchor. It is
+    // scheduled only after phase 1 returned, so it cannot fire from inside a nested loop phase 1
+    // may enter, and it uses the main window as its context object so it is cancelled with the
+    // window.
+    //
+    // ParseAutoExitAfterMs() returns nullopt when the variable is unset, non-numeric or <= 0; in
+    // that case no timer is registered and g_auto_exit_armed stays false, which leaves startup,
+    // shutdown and the log byte-for-byte unchanged.
+    if (const auto auto_exit_after_ms = ParseAutoExitAfterMs()) {
+        g_auto_exit_armed = true;
+
+        // The delay is captured by value: the optional above dies at the end of the if
+        // statement, long before the timer fires. The window is captured by reference
+        // because it outlives the event loop this timer runs in.
+        QTimer::singleShot(*auto_exit_after_ms, &main_window,
+                           [&main_window, after_ms = *auto_exit_after_ms]() {
+                               GRenderWindow* render_window = FindRenderWindow(main_window);
+                               const bool emulation_running = IsEmulationRunning(main_window);
+                               const bool render_visible =
+                                   render_window != nullptr && render_window->isVisible();
+
+                               LOG_WARNING(Frontend,
+                                           "[auto-exit] phase1: emulation_running={} "
+                                           "main_visible={} render_visible={}",
+                                           emulation_running, main_window.isVisible(),
+                                           render_visible);
+
+                               if (!emulation_running) {
+                                   LOG_WARNING(Frontend,
+                                               "[auto-exit] phase1: no game running; closing the "
+                                               "main window");
+                                   if (!main_window.close()) {
+                                       LOG_WARNING(Frontend,
+                                                   "[auto-exit] phase1: main window close() "
+                                                   "returned false; the event loop keeps running");
+                                   }
+                               } else if (render_window == nullptr) {
+                                   // Only reachable if the render window does not exist, which
+                                   // would itself be a bug; fall back to the slot Closed() is
+                                   // wired to so the run still produces checkpoints.
+                                   LOG_WARNING(Frontend,
+                                               "[auto-exit] phase1: no GRenderWindow found; "
+                                               "invoking GMainWindow::OnStopGame() directly");
+                                   QMetaObject::invokeMethod(&main_window, "OnStopGame",
+                                                             Qt::DirectConnection);
+                               } else if (render_window->isWindow()) {
+                                   LOG_WARNING(Frontend,
+                                               "[auto-exit] phase1: multi-window mode; closing "
+                                               "the game window (GRenderWindow::close())");
+                                   if (!render_window->close()) {
+                                       LOG_WARNING(Frontend,
+                                                   "[auto-exit] phase1: GRenderWindow::close() "
+                                                   "returned false; the game was not stopped");
+                                   }
+                               } else {
+                                   LOG_WARNING(Frontend,
+                                               "[auto-exit] phase1: single-window mode; the game "
+                                               "is an embedded child widget, emitting the Closed() "
+                                               "signal its closeEvent emits");
+                                   emit render_window->Closed();
+                               }
+
+                               LOG_WARNING(Frontend,
+                                           "[auto-exit] phase1: stop request returned "
+                                           "(emulation_running={}, hook delay={} ms)",
+                                           IsEmulationRunning(main_window), after_ms);
+
+                               QTimer::singleShot(3000, &main_window, [window = &main_window]() {
+                                   LOG_WARNING(Frontend,
+                                               "[auto-exit] phase2: closing main window");
+                                   if (!window->close()) {
+                                       LOG_WARNING(Frontend,
+                                                   "[auto-exit] phase2: main window close() "
+                                                   "returned false; the event loop keeps running");
+                                   }
+                               });
+                           });
+    }
+
     int result = app.exec();
+
+    // Printed on every exit, hook or not: this line is the on-disk proof that the event
+    // loop returned on its own, i.e. that closeEvent -> ShutdownGame ran and the process
+    // was not killed from outside with the window close path still pending. It has to stay
+    // ahead of Common::Log::Stop() below, or the entry would be queued after the logging
+    // backend has been stopped and never reach the log file.
+    LOG_INFO(Frontend, "auto-exit hook: event loop returned, exit code {}", result);
+
     detached_tasks.WaitForAllTasks();
     // Common::Log::Start() launches a dedicated backend thread that only
     // flushes to disk on its own size-threshold check inside Write() - there

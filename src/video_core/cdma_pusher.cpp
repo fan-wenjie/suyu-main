@@ -5,9 +5,10 @@
 // SPDX-License-Identifier: MIT
 
 #include <bit>
+#include <optional>
 
+#include "common/logging.h"
 #include "common/thread.h"
-#include "core/core.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/control.h"
@@ -25,7 +26,10 @@ CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
 {
     thread = std::jthread([this](std::stop_token stop_token) {
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
-        ChCommandHeaderList command_list{host1x.System().ApplicationMemory(), 0, 0};
+        // Receives the next list from the queue. It is only dereferenced after the assignment
+        // below, which is what gives it the guest memory reference; constructing a placeholder
+        // here would require a guest memory reference the pusher must not know about.
+        std::optional<ChCommandHeaderList> command_list;
         u32 count{};
         u32 method_offset{};
         u32 mask{};
@@ -43,7 +47,7 @@ CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
             }
 
             size_t i = 0;
-            for (const auto value : command_list) {
+            for (const auto value : *command_list) {
                 i++;
                 if (mask != 0) {
                     const auto lbs = static_cast<u32>(std::countr_zero(mask));
@@ -83,7 +87,7 @@ CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
                     break;
                 }
                 default:
-                    LOG_ERROR(HW_GPU, "Bad command at index {} (bytes {:#X}), buffer size {}", i - 1, (i - 1) * sizeof(u32), command_list.size());
+                    LOG_ERROR(HW_GPU, "Bad command at index {} (bytes {:#X}), buffer size {}", i - 1, (i - 1) * sizeof(u32), command_list->size());
                     UNIMPLEMENTED_MSG("ChSubmission mode {} is not implemented!", u32(mode));
                     break;
                 }

@@ -217,10 +217,10 @@ void DeviceMemoryManager<Traits>::Free(DAddr start, size_t size) {
 template <typename Traits>
 void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size_t size, Asid asid,
                                       bool track) {
-    Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    Core::Memory::Memory* process_memory = TryGetProcessMemory(asid);
     // Device writes reach the backing with no CPU-side hook, so recompiled code
     // mapped here must keep its per-entry check (ABI 6 GG1).
-    if (Core::RecompGuardGen::Watching()) {
+    if (process_memory != nullptr && Core::RecompGuardGen::Watching()) {
         Core::RecompGuardGen::OnDeviceMap(process_memory->GetPageTableView().entries,
                                           virtual_address, size);
     }
@@ -257,6 +257,73 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
 }
 
 template <typename Traits>
+bool DeviceMemoryManager<Traits>::MapRawPages(DAddr address, std::span<const PAddr> pages) {
+    if (pages.empty()) {
+        return false;
+    }
+
+    const size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
+    const size_t num_pages = pages.size();
+    const size_t tracked_pages = tracked_entries.size();
+    const size_t physical_pages = compressed_device_addr.size();
+
+    // Validate the whole request before touching the table: a half-applied mapping would leave
+    // the device address space in a state no Unmap() could describe.
+    if (start_page_d >= tracked_pages || num_pages > tracked_pages - start_page_d) {
+        LOG_ERROR(HW_Memory, "MapRawPages: DAddr {:#X} + {} pages is outside the device AS",
+                  address, num_pages);
+        return false;
+    }
+    for (const PAddr page : pages) {
+        if ((page & page_mask) != 0) {
+            LOG_ERROR(HW_Memory, "MapRawPages: unaligned physical page {:#X}", page);
+            return false;
+        }
+        if ((page >> page_bits) >= physical_pages) {
+            LOG_ERROR(HW_Memory,
+                      "MapRawPages: physical page {:#X} is outside the {} page physical table "
+                      "(the two processes disagree about the guest memory layout?)",
+                      page >> page_bits, physical_pages);
+            return false;
+        }
+    }
+
+    std::scoped_lock lk(mapping_guard);
+    for (size_t i = 0; i < num_pages; i++) {
+        const u32 phys_addr = static_cast<u32>(pages[i] >> page_bits) + 1U;
+        tracked_entries[start_page_d + i].compressed_physical_ptr = phys_addr;
+        // There is no guest VA in this process: leave the CPU backing empty so the cache-count
+        // bookkeeping skips these pages instead of dereferencing an address it does not own.
+        tracked_entries[start_page_d + i].cpu_backing_address = 0;
+        const u32 base_dev = compressed_device_addr[phys_addr - 1U];
+        const u32 new_dev = static_cast<u32>(start_page_d + i);
+        if (base_dev == 0) [[likely]] {
+            compressed_device_addr[phys_addr - 1U] = new_dev;
+            continue;
+        }
+        u32 start_id = base_dev & MULTI_MASK;
+        if ((base_dev >> MULTI_FLAG_BITS) == 0) {
+            start_id = impl->multi_dev_address.Register(base_dev);
+            compressed_device_addr[phys_addr - 1U] = MULTI_FLAG | start_id;
+        }
+        impl->multi_dev_address.Register(new_dev, start_id);
+    }
+
+    // Same meaning as the counters TrackContinuityImpl() writes, derived from the page list:
+    // entry i covers `continuity` pages starting at i, all physically contiguous.
+    tracked_entries[start_page_d + num_pages - 1].continuity_tracker = 1;
+    for (size_t i = num_pages - 1; i > 0; i--) {
+        const bool contiguous = pages[i] == pages[i - 1] + page_size;
+        const u32 next = tracked_entries[start_page_d + i].continuity_tracker;
+        tracked_entries[start_page_d + i - 1].continuity_tracker =
+            contiguous ? next + 1U : 1U;
+    }
+
+    t_slot = {};
+    return true;
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
@@ -287,7 +354,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
 template <typename Traits>
 void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtual_address,
                                                       size_t size, Asid asid) {
-    Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    Core::Memory::Memory* process_memory = TryGetProcessMemory(asid);
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     uintptr_t last_ptr = 0;
@@ -295,9 +362,14 @@ void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtu
     for (size_t i = num_pages; i > 0; i--) {
         size_t index = i - 1;
         const VAddr new_vaddress = virtual_address + index * Memory::YUZU_PAGESIZE;
-        const uintptr_t new_ptr = reinterpret_cast<uintptr_t>(
-            process_memory->GetPointerSilent(Common::ProcessAddress(new_vaddress)));
-        if (new_ptr + page_size == last_ptr) {
+        // Without a CPU-side process there is no host pointer to compare, so no two pages can be
+        // proven contiguous; continuity_tracker = 1 is the "this page only" value GetSpan() needs.
+        const uintptr_t new_ptr =
+            process_memory == nullptr
+                ? 0
+                : reinterpret_cast<uintptr_t>(
+                      process_memory->GetPointerSilent(Common::ProcessAddress(new_vaddress)));
+        if (process_memory != nullptr && new_ptr + page_size == last_ptr) {
             page_count++;
         } else {
             page_count = 1;
@@ -559,7 +631,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     const size_t page_end = Common::DivCeil(addr + size, Memory::YUZU_PAGESIZE);
     size_t page = addr >> Memory::YUZU_PAGEBITS;
     auto [asid, base_vaddress] = ExtractCPUBacking(page);
-    auto* memory_device_inter = registered_processes[asid.id];
+    auto* memory_device_inter = TryGetProcessMemory(asid);
     const auto release_pending = [&] {
         if (uncache_bytes > 0) {
             if (memory_device_inter != nullptr) {
@@ -589,7 +661,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
 
         if (asid.id != asid_2.id) [[unlikely]] {
             release_pending();
-            memory_device_inter = registered_processes[asid_2.id];
+            memory_device_inter = TryGetProcessMemory(asid_2);
         }
 
         if (vpage != old_vpage + 1) [[unlikely]] {

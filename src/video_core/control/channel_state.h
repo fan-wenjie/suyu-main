@@ -17,13 +17,11 @@
 #include "video_core/engines/nv01_timer.h"
 #include "video_core/dma_pusher.h"
 
-namespace Core {
-class System;
-}
-
 namespace VideoCore {
+class GpuBackend;
+class GpuPlatform;
 class RasterizerInterface;
-}
+} // namespace VideoCore
 
 namespace Tegra {
 
@@ -35,12 +33,13 @@ namespace Control {
 struct ChannelState {
     explicit ChannelState(s32 bind_id);
 
-    void Init(Core::System& system, u64 program_id);
+    void Init(VideoCore::GpuPlatform& platform, VideoCore::GpuBackend& gpu, u64 program_id);
 
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
     struct Payload {
-        explicit Payload(Core::System& system, MemoryManager& memory_manager, ChannelState& channel_state);
+        explicit Payload(VideoCore::GpuPlatform& platform, VideoCore::GpuBackend& gpu,
+                         MemoryManager& memory_manager, ChannelState& channel_state);
 
         /// 3D engine
         Engines::Maxwell3D maxwell_3d;

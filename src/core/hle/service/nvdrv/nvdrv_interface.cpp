@@ -174,9 +174,10 @@ void NVDRV::Initialize(HLERequestContext& ctx) {
     [[maybe_unused]] const auto transfer_memory_handle{ctx.GetCopyHandle(1)};
     [[maybe_unused]] const auto transfer_memory_size = rp.Pop<u32>();
 
-    auto& container = nvdrv->GetContainer();
     auto process = ctx.GetObjectFromHandle<Kernel::KProcess>(process_handle);
-    session_id = container.OpenSession(process.GetPointerUnsafe());
+    // Module owns the single-process / remote distinction: in remote mode there is no Container
+    // (Host1x lives in suyu_gfx), so the session is a lightweight record there.
+    session_id = nvdrv->OpenSession(process.GetPointerUnsafe());
 
     is_initialized = true;
 }
@@ -195,14 +196,22 @@ void NVDRV::QueryEvent(HLERequestContext& ctx) {
     Kernel::KEvent* event = nullptr;
     NvResult result = nvdrv->QueryEvent(fd, event_id, event);
 
-    if (result == NvResult::Success) {
+    if (result == NvResult::Success && event != nullptr) {
         IPC::ResponseBuilder rb{ctx, 3, 1};
         rb.Push(ResultSuccess);
         auto& readable_event = event->GetReadableEvent();
         rb.PushCopyObjects(ctx, readable_event);
         rb.PushEnum(NvResult::Success);
     } else {
-        LOG_ERROR(Service_NVDRV, "Invalid event request!");
+        if (result == NvResult::Success) {
+            // A device answered Success without handing out an event. That is a device bug: report
+            // it as the BadParameter it is instead of dereferencing a null KEvent below.
+            result = NvResult::BadParameter;
+        }
+        // Name the request that failed: without fd/event_id this line cannot be told apart from a
+        // guest that simply asked for an event id the device does not expose.
+        LOG_ERROR(Service_NVDRV, "Invalid event request! fd={}, event_id={:#X}, result={:#X}", fd,
+                  event_id, static_cast<u32>(result));
         IPC::ResponseBuilder rb{ctx, 3};
         rb.Push(ResultSuccess);
         rb.PushEnum(result);
@@ -267,8 +276,7 @@ NVDRV::NVDRV(Core::System& system_, std::shared_ptr<Module> nvdrv_, const char* 
 
 NVDRV::~NVDRV() {
     if (is_initialized) {
-        auto& container = nvdrv->GetContainer();
-        container.CloseSession(session_id);
+        nvdrv->CloseSession(session_id);
     }
 }
 

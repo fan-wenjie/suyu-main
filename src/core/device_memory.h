@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "common/host_memory.h"
 #include "common/typed_address.h"
 
@@ -20,6 +22,20 @@ class DeviceMemory {
 public:
     explicit DeviceMemory();
     ~DeviceMemory();
+
+    /**
+     * Adopts an already-created host backing instead of allocating a private arena.
+     *
+     * The split GPU process (`suyu_gfx`) maps the backend's shared section with
+     * `Common::HostMemory::ImportBacking()` and must hand *that* mapping to the GPU stack. The
+     * default constructor would first allocate a multi-GiB private arena that is thrown away a
+     * moment later, which is slow and briefly doubles the process' committed memory. Taking the
+     * imported object by value removes that temporary entirely.
+     *
+     * The adopted backing is expected to be fully mapped already (ImportBacking() guarantees the
+     * base pointer); no additional mapping or resizing is performed here.
+     */
+    explicit DeviceMemory(Common::HostMemory&& adopted) noexcept : buffer{std::move(adopted)} {}
 
     DeviceMemory& operator=(const DeviceMemory&) = delete;
     DeviceMemory(const DeviceMemory&) = delete;

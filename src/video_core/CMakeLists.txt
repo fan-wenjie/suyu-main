@@ -92,6 +92,7 @@ add_library(video_core STATIC
     fence_manager.h
     gpu.cpp
     gpu.h
+    gpu_backend_remote.cpp
     gpu_thread.cpp
     gpu_thread.h
     guest_memory.h
@@ -327,7 +328,7 @@ if (ENABLE_OPENGL)
     )
 endif()
 
-target_link_libraries(video_core PUBLIC common core)
+target_link_libraries(video_core PUBLIC common core gfx_ipc)
 target_link_libraries(video_core PUBLIC shader_recompiler stb bc_decoder gpu_logging)
 if (ENABLE_OPENGL)
     target_link_libraries(video_core PUBLIC glad)

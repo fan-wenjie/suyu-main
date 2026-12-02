@@ -325,6 +325,24 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
     return freeInfo;
 }
 
+void NvMap::DuplicateHostHandle(u32 handle, bool internal_session) {
+    DuplicateHandle(handle, internal_session);
+}
+
+DAddr NvMap::PinHostHandle(u32 handle, bool low_area_pin) {
+    return PinHandle(handle, low_area_pin);
+}
+
+void NvMap::UnpinHostHandle(u32 handle) {
+    UnpinHandle(handle);
+}
+
+void NvMap::FreeHostHandle(u32 handle, bool internal_session) {
+    // nvnflinger only needs the reference to be dropped; the FreeInfo result belongs to the nvmap
+    // device's IocFree handler.
+    (void)FreeHandle(handle, internal_session);
+}
+
 void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
     auto handles_copy = [&] {
         std::scoped_lock lk{handles_lock};
@@ -339,6 +357,81 @@ void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
             }
         }
         FreeHandle(id, false);
+    }
+}
+
+void RemoteNvMap::DuplicateHostHandle(u32 handle, bool internal_session) {
+    std::scoped_lock lock{mutex};
+
+    Counts& counts = handles[handle];
+    if (internal_session) {
+        counts.internal_dupes++;
+    } else {
+        counts.dupes++;
+    }
+}
+
+DAddr RemoteNvMap::PinHostHandle(u32 handle, bool low_area_pin) {
+    (void)low_area_pin;
+    std::scoped_lock lock{mutex};
+
+    // No SMMU/Host1x exists in this process, and the wire protocol has no "pin" request. Keep the
+    // same refcount shape as NvMap::PinHandle so an unbalanced GraphicBuffer is still detectable,
+    // but report "not mapped" to the caller. GraphicBuffer ignores this value; the only real
+    // consumer, nvdisp_disp0::Composite(), is bypassed in split mode.
+    Counts& counts = handles[handle];
+    counts.pins++;
+    return DAddr{};
+}
+
+void RemoteNvMap::UnpinHostHandle(u32 handle) {
+    std::scoped_lock lock{mutex};
+
+    const auto it = handles.find(handle);
+    if (it == handles.end()) {
+        LOG_DEBUG(Service_NVDRV, "RemoteNvMap: unpin of unknown handle {:#X}", handle);
+        return;
+    }
+
+    Counts& counts = it->second;
+    if (counts.pins > 0) {
+        counts.pins--;
+    } else {
+        LOG_WARNING(Service_NVDRV, "RemoteNvMap: pin count imbalance for handle {:#X}", handle);
+    }
+
+    if (counts.dupes <= 0 && counts.internal_dupes <= 0 && counts.pins <= 0) {
+        handles.erase(it);
+    }
+}
+
+void RemoteNvMap::FreeHostHandle(u32 handle, bool internal_session) {
+    std::scoped_lock lock{mutex};
+
+    const auto it = handles.find(handle);
+    if (it == handles.end()) {
+        LOG_DEBUG(Service_NVDRV, "RemoteNvMap: free of unknown handle {:#X}", handle);
+        return;
+    }
+
+    Counts& counts = it->second;
+    if (internal_session) {
+        if (counts.internal_dupes > 0) {
+            counts.internal_dupes--;
+        } else {
+            LOG_WARNING(Service_NVDRV, "RemoteNvMap: internal dupe imbalance for handle {:#X}",
+                        handle);
+        }
+    } else {
+        if (counts.dupes > 0) {
+            counts.dupes--;
+        } else {
+            LOG_WARNING(Service_NVDRV, "RemoteNvMap: dupe imbalance for handle {:#X}", handle);
+        }
+    }
+
+    if (counts.dupes <= 0 && counts.internal_dupes <= 0 && counts.pins <= 0) {
+        handles.erase(it);
     }
 }
 

@@ -7,10 +7,15 @@
 #include "core/core.h"
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
+#include "core/hle/service/nvnflinger/buffer_item.h"
+#include "core/hle/service/nvnflinger/buffer_item_consumer.h"
 #include "core/hle/service/nvnflinger/display.h"
 #include "core/hle/service/nvnflinger/hos_binder_driver_server.h"
 #include "core/hle/service/nvnflinger/surface_flinger.h"
 #include "core/hle/service/sm/sm.h"
+
+#include <atomic>
+#include <chrono>
 
 #include "core/hle/service/nvnflinger/buffer_queue_consumer.h"
 #include "core/hle/service/nvnflinger/buffer_queue_core.h"
@@ -43,9 +48,56 @@ bool SurfaceFlinger::ComposeDisplay(s32* out_swap_interval, f32* out_compose_spe
         return false;
     }
 
+    if (nvdrv->IsRemote()) {
+        return this->ComposeDisplayRemote(out_swap_interval, out_compose_speed_scale, *display);
+    }
+
     *out_swap_interval =
         m_composer.ComposeLocked(out_compose_speed_scale, *display,
                                  *nvdrv->GetDevice<Nvidia::Devices::nvdisp_disp0>(disp_fd));
+    return true;
+}
+
+bool SurfaceFlinger::ComposeDisplayRemote(s32* out_swap_interval, f32* out_compose_speed_scale,
+                                          Display& display) {
+    // In split mode /dev/nvdisp_disp0 is a frontend device: GetDevice() would return nullptr and
+    // nvdisp_disp0::Composite() needs the Container/Host1x that live in suyu_gfx. The P5 wire has
+    // no composite-by-nvmap-handle request yet, so pixels cannot be presented here. What still has
+    // to happen is the consumer side of every BufferQueue: without it the producer runs out of
+    // slots and the guest blocks in DequeueBuffer waiting for a release that never comes.
+    static std::atomic_bool reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
+        LOG_WARNING(Service_Nvnflinger,
+                    "split mode: nvdisp composition is not bridged yet; layer buffers are "
+                    "released without being presented");
+    }
+
+    *out_swap_interval = 1;
+    *out_compose_speed_scale = 1.0f;
+
+    bool any_visible = false;
+    for (auto& layer : display.stack.layers) {
+        if (layer->visible) {
+            any_visible = true;
+            break;
+        }
+    }
+    if (!any_visible) {
+        return true;
+    }
+
+    for (auto& layer : display.stack.layers) {
+        android::BufferItem item{};
+        if (layer->buffer_item_consumer->AcquireBuffer(&item, std::chrono::nanoseconds{},
+                                                       false) != android::Status::NoError) {
+            continue;
+        }
+        if (layer->buffer_item_consumer->ReleaseBuffer(item, android::Fence::NoFence()) !=
+            android::Status::NoError) {
+            LOG_WARNING(Service_Nvnflinger, "split mode: failed to release a layer buffer");
+        }
+    }
+
     return true;
 }
 
@@ -132,7 +184,7 @@ std::shared_ptr<Layer> SurfaceFlinger::FindLayer(s32 consumer_binder_id) {
 }
 
 void SurfaceFlinger::CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id) {
-    auto& nvmap = nvdrv->GetContainer().GetNvMapFile();
+    auto& nvmap = nvdrv->GetNvMapBackend();
     auto core = std::make_shared<android::BufferQueueCore>();
     auto producer = std::make_shared<android::BufferQueueProducer>(m_context, core, nvmap);
     auto consumer = std::make_shared<android::BufferQueueConsumer>(core);

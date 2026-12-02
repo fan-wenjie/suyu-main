@@ -8,7 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <regex>
 #include <thread>
 
@@ -255,11 +257,23 @@ struct FileBackend final : public Backend {
         void(FS::RemoveFile(old_filename));
         void(FS::RenameFile(filename, old_filename));
         file.emplace(filename, FS::FileAccessMode::Write, FS::FileType::TextFile);
+        if (!file->IsOpen()) {
+            // Logging is not initialized yet, so LOG_ERROR would only reach the console/debugger
+            // backends. stderr is still useful: a redirected suyu_gfx stdout/stderr archive keeps
+            // this line, which is how a bad SUYU_LOG_DIR becomes visible.
+            std::fprintf(stderr, "common: could not open the log file '%s'\n",
+                         FS::PathToUTF8String(filename).c_str());
+        }
     }
     ~FileBackend() noexcept override = default;
 
     void Write(const Entry& entry) noexcept override {
         if (!enabled)
+            return;
+
+        // Opening can fail (read-only directory, an invalid SUYU_LOG_DIR, another process holding
+        // the file); logging must never take the process down because of it.
+        if (!file || !file->IsOpen())
             return;
 
         auto message = FormatLogMessage(entry).append(1, '\n');
@@ -301,13 +315,63 @@ struct FileBackend final : public Backend {
     }
 
     void Flush() noexcept override {
-        file->Flush();
+        if (file && file->IsOpen())
+            file->Flush();
     }
 private:
     std::optional<FS::IOFile> file;
     std::size_t bytes_written = 0;
     bool enabled = true;
 };
+#endif
+
+#ifndef __OPENORBIS__
+namespace {
+
+/// @brief Reads an override from the process environment, treating an empty value as unset.
+const char* GetLogEnvironmentVariable(const char* name) noexcept {
+    const char* const value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? value : nullptr;
+}
+
+/// @brief Resolves the file the file backend writes to.
+///
+/// The default is <LogDir>/suyu_log.txt, exactly as before. Two environment variables let a second
+/// process (suyu_gfx.exe) write its own file instead of the emulator's:
+///
+///   SUYU_LOG_FILE  replaces the file name; an absolute path is used verbatim
+///   SUYU_LOG_DIR   replaces the directory the (relative) file name is resolved against
+///
+/// They are read once from Initialize(), so they have to be set before it is called. The frontend
+/// sets both right before Common::Log::Initialize() (src/suyu_gfx/main.cpp). Without them the
+/// backend keeps writing suyu_log.txt, byte for byte as before.
+std::filesystem::path GetLogFilePath(bool& overridden) {
+    using namespace Common::FS;
+
+    overridden = false;
+
+    std::filesystem::path directory = GetSuyuPath(SuyuPath::LogDir);
+    if (const char* const env_directory = GetLogEnvironmentVariable("SUYU_LOG_DIR");
+        env_directory != nullptr) {
+        directory = std::filesystem::path{ToU8String(env_directory)};
+        overridden = true;
+    }
+
+    if (const char* const env_file = GetLogEnvironmentVariable("SUYU_LOG_FILE");
+        env_file != nullptr) {
+        overridden = true;
+        const std::filesystem::path file{ToU8String(env_file)};
+        // An absolute path names the file itself; a bare name is relative to the directory above.
+        if (file.is_absolute()) {
+            return file;
+        }
+        return directory / file;
+    }
+
+    return directory / LOG_FILE;
+}
+
+} // Anonymous namespace
 #endif
 
 #ifdef _WIN32
@@ -384,6 +448,19 @@ struct Impl {
 // it's ran at global static ctor() time... so BE CAREFUL MFER!
 static std::optional<Common::Log::Impl> logging_instance{};
 
+namespace {
+/// Process-local override set by SetFileBackendPath() before Initialize(). A function-local static
+/// keeps it independent of static initialization order.
+std::optional<std::filesystem::path>& FileBackendPathOverride() {
+    static std::optional<std::filesystem::path> path;
+    return path;
+}
+} // Anonymous namespace
+
+void SetFileBackendPath(std::filesystem::path path) {
+    FileBackendPathOverride() = path;
+}
+
 void Initialize() {
     if (logging_instance) {
         LOG_WARNING(Log, "Reinitializing logging backend");
@@ -392,9 +469,31 @@ void Initialize() {
         logging_instance->filter.ParseFilterString(Settings::values.log_filter.GetValue());
 #ifndef __OPENORBIS__
         using namespace Common::FS;
-        const auto& log_dir = GetSuyuPath(SuyuPath::LogDir);
-        void(CreateDir(log_dir));
-        logging_instance->file_backend.emplace(log_dir / LOG_FILE);
+        std::filesystem::path log_path = GetSuyuPath(SuyuPath::LogDir) / LOG_FILE;
+        bool log_path_overridden = false;
+        try {
+            if (auto& file_backend_override = FileBackendPathOverride(); file_backend_override) {
+                log_path = *file_backend_override;
+                log_path_overridden = true;
+            } else {
+                log_path = GetLogFilePath(log_path_overridden);
+            }
+        } catch (const std::exception&) {
+            // A path the environment cannot represent must not keep the file backend from
+            // starting; fall back to the default location instead.
+            log_path_overridden = false;
+            log_path = GetSuyuPath(SuyuPath::LogDir) / LOG_FILE;
+        }
+        // Recursively creating the parent also handles a SUYU_LOG_DIR that does not exist yet;
+        // for the default path the parent is the log directory, as before. An empty parent (a bare
+        // relative file name) is left alone instead of logging a spurious CreateDirs() error.
+        if (!log_path.parent_path().empty()) {
+            void(CreateParentDirs(log_path));
+        }
+        logging_instance->file_backend.emplace(log_path);
+        if (log_path_overridden) {
+            LOG_INFO(Log, "Logging to '{}'", PathToUTF8String(log_path));
+        }
 #endif
     }
 }
@@ -485,6 +584,33 @@ bool AdmitLogMessage(const char* filename, unsigned int line_num, u64& out_suppr
     return false;
 }
 
+/// Emits one message that already passed the filter: builds the Entry, writes it to every backend
+/// and flushes each backend when the log_flush_line setting asks for it.
+///
+/// Shared by FmtLogMessageImpl() and FmtLogMessageImplNoThrottle() so the diagnostics path cannot
+/// drift from the ordinary one. The only difference between the two is whether the message had to
+/// pass AdmitLogMessage() first; `suppressed` is always 0 when it was not consulted, which keeps the
+/// message exactly as formatted, without a "[N repeats suppressed]" prefix.
+void WriteLogEntry(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args, u64 suppressed) {
+    auto const flush = ::Settings::values.log_flush_line.GetValue();
+    logging_instance->ForEachBackend([=](Backend& backend) {
+        backend.Write(Entry{
+            .message = suppressed == 0
+                           ? fmt::vformat(format, args)
+                           : fmt::format("[{} repeats suppressed] {}", suppressed,
+                                         fmt::vformat(format, args)),
+            .timestamp = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - logging_instance->time_origin),
+            .log_class = log_class,
+            .log_level = log_level,
+            .filename = TrimSourcePath(filename),
+            .function = function,
+            .line_num = line_num,
+        });
+        if (flush)
+            backend.Flush();
+    });
+}
+
 } // namespace
 
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args) {
@@ -493,23 +619,13 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, u
         if (!AdmitLogMessage(filename, line_num, suppressed)) {
             return;
         }
-        auto const flush = ::Settings::values.log_flush_line.GetValue();
-        logging_instance->ForEachBackend([=](Backend& backend) {
-            backend.Write(Entry{
-                .message = suppressed == 0
-                               ? fmt::vformat(format, args)
-                               : fmt::format("[{} repeats suppressed] {}", suppressed,
-                                             fmt::vformat(format, args)),
-                .timestamp = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - logging_instance->time_origin),
-                .log_class = log_class,
-                .log_level = log_level,
-                .filename = TrimSourcePath(filename),
-                .function = function,
-                .line_num = line_num,
-            });
-            if (flush)
-                backend.Flush();
-        });
+        WriteLogEntry(log_class, log_level, filename, line_num, function, format, args, suppressed);
+    }
+}
+
+void FmtLogMessageImplNoThrottle(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args) {
+    if (logging_instance && logging_instance->filter.CheckMessage(log_class, log_level)) {
+        WriteLogEntry(log_class, log_level, filename, line_num, function, format, args, 0);
     }
 }
 } // namespace Common::Log

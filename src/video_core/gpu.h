@@ -13,13 +13,15 @@
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/gpu_backend.h"
 #include "video_core/rasterizer_download_area.h"
 
 namespace Core {
-class System;
+class DeviceMemory;
 } // namespace Core
 
 namespace VideoCore {
+class GpuPlatform;
 class RendererBase;
 class ShaderNotify;
 } // namespace VideoCore
@@ -135,127 +137,130 @@ class Host1x;
 
 class MemoryManager;
 
-class GPU final {
+class GPU final : public VideoCore::GpuBackend {
 public:
-    explicit GPU(Core::System& system, bool is_async, bool use_nvdec);
-    ~GPU();
+    /// @param platform       Host services the GPU stack needs. Outlives the GPU.
+    /// @param device_memory  Guest physical memory backing Host1x's device memory manager.
+    GPU(VideoCore::GpuPlatform& platform, Core::DeviceMemory& device_memory, bool is_async,
+        bool use_nvdec);
+    ~GPU() override;
 
     /// Binds a renderer to the GPU.
-    void BindRenderer(std::unique_ptr<VideoCore::RendererBase> renderer);
+    void BindRenderer(std::unique_ptr<VideoCore::RendererBase> renderer) override;
 
     /// Flush all current written commands into the host GPU for execution.
-    void FlushCommands();
+    void FlushCommands() override;
     /// Synchronizes CPU writes with Host GPU memory.
-    void InvalidateGPUCache();
+    void InvalidateGPUCache() override;
     /// Signal the ending of command list.
-    void OnCommandListEnd();
+    void OnCommandListEnd() override;
 
-    std::shared_ptr<Control::ChannelState> AllocateChannel();
+    [[nodiscard]] std::shared_ptr<Control::ChannelState> AllocateChannel() override;
 
-    void InitChannel(Control::ChannelState& to_init, u64 program_id);
+    void InitChannel(Control::ChannelState& to_init, u64 program_id) override;
 
-    void BindChannel(s32 channel_id);
+    void BindChannel(s32 channel_id) override;
 
-    void ReleaseChannel(Control::ChannelState& to_release);
+    void ReleaseChannel(Control::ChannelState& to_release) override;
 
-    void InitAddressSpace(Tegra::MemoryManager& memory_manager);
+    void InitAddressSpace(Tegra::MemoryManager& memory_manager) override;
 
     /// Request a host GPU memory flush from the CPU.
-    [[nodiscard]] u64 RequestFlush(DAddr addr, std::size_t size);
+    [[nodiscard]] u64 RequestFlush(DAddr addr, std::size_t size) override;
 
     /// Obtains current flush request fence id.
-    [[nodiscard]] u64 CurrentSyncRequestFence() const;
+    [[nodiscard]] u64 CurrentSyncRequestFence() const override;
 
-    void WaitForSyncOperation(u64 fence);
+    void WaitForSyncOperation(u64 fence) override;
 
     /// Tick pending requests within the GPU.
-    void TickWork();
+    void TickWork() override;
 
-    /// Gets a mutable reference to the Host1x interface
-    [[nodiscard]] Host1x::Host1x& Host1x();
+    /// Gets a mutable reference to the Host1x interface owned by this backend.
+    [[nodiscard]] Tegra::Host1x::Host1x& Host1x() override;
 
-    /// Gets an immutable reference to the Host1x interface.
-    [[nodiscard]] const Host1x::Host1x& Host1x() const;
+    /// Gets an immutable reference to the Host1x interface owned by this backend.
+    [[nodiscard]] const Tegra::Host1x::Host1x& Host1x() const override;
 
     /// Returns a reference to the Maxwell3D GPU engine.
-    [[nodiscard]] Engines::Maxwell3D& Maxwell3D();
+    [[nodiscard]] Engines::Maxwell3D& Maxwell3D() override;
 
     /// Returns a const reference to the Maxwell3D GPU engine.
-    [[nodiscard]] const Engines::Maxwell3D& Maxwell3D() const;
+    [[nodiscard]] const Engines::Maxwell3D& Maxwell3D() const override;
 
     /// Returns a reference to the KeplerCompute GPU engine.
-    [[nodiscard]] Engines::KeplerCompute& KeplerCompute();
+    [[nodiscard]] Engines::KeplerCompute& KeplerCompute() override;
 
     /// Returns a reference to the KeplerCompute GPU engine.
-    [[nodiscard]] const Engines::KeplerCompute& KeplerCompute() const;
+    [[nodiscard]] const Engines::KeplerCompute& KeplerCompute() const override;
 
     /// Returns a reference to the GPU DMA pusher.
-    [[nodiscard]] Tegra::DmaPusher& DmaPusher();
+    [[nodiscard]] Tegra::DmaPusher& DmaPusher() override;
 
     /// Returns a const reference to the GPU DMA pusher.
-    [[nodiscard]] const Tegra::DmaPusher& DmaPusher() const;
+    [[nodiscard]] const Tegra::DmaPusher& DmaPusher() const override;
 
     /// Returns a reference to the underlying renderer.
-    [[nodiscard]] VideoCore::RendererBase& Renderer();
+    [[nodiscard]] VideoCore::RendererBase& Renderer() override;
 
     /// Returns a const reference to the underlying renderer.
-    [[nodiscard]] const VideoCore::RendererBase& Renderer() const;
+    [[nodiscard]] const VideoCore::RendererBase& Renderer() const override;
 
     /// Returns a reference to the shader notifier.
-    [[nodiscard]] VideoCore::ShaderNotify& ShaderNotify();
+    [[nodiscard]] VideoCore::ShaderNotify& ShaderNotify() override;
 
     /// Returns a const reference to the shader notifier.
-    [[nodiscard]] const VideoCore::ShaderNotify& ShaderNotify() const;
+    [[nodiscard]] const VideoCore::ShaderNotify& ShaderNotify() const override;
 
-    [[nodiscard]] u64 GetTicks() const;
+    [[nodiscard]] u64 GetTicks() const override;
 
-    [[nodiscard]] bool IsAsync() const;
+    [[nodiscard]] bool IsAsync() const override;
 
-    [[nodiscard]] bool UseNvdec() const;
+    [[nodiscard]] bool UseNvdec() const override;
 
-    void RendererFrameEndNotify();
+    void RendererFrameEndNotify() override;
 
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
-                          std::vector<Service::Nvidia::NvFence>&& fences);
+                          std::vector<Service::Nvidia::NvFence>&& fences) override;
 
-    std::vector<u8> GetAppletCaptureBuffer();
+    std::vector<u8> GetAppletCaptureBuffer() override;
 
     /// Performs any additional setup necessary in order to begin GPU emulation.
     /// This can be used to launch any necessary threads and register any necessary
     /// core timing events.
-    void Start();
+    void Start() override;
 
     /// Performs any additional necessary steps to shutdown GPU emulation.
-    void NotifyShutdown();
+    void NotifyShutdown() override;
 
     /// Stops and joins the GPU thread. Must run before anything it reads (guest/device
     /// memory mappings, channels) is torn down.
-    void ShutdownThread();
+    void ShutdownThread() override;
 
     /// Obtain the CPU Context
-    void ObtainContext();
+    void ObtainContext() override;
 
     /// Release the CPU Context
-    void ReleaseContext();
+    void ReleaseContext() override;
 
     /// Push GPU command entries to be processed
-    void PushGPUEntries(s32 channel, Tegra::CommandList&& entries);
+    void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) override;
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
-    [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size);
+    [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) override;
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
-    void FlushRegion(DAddr addr, u64 size);
+    void FlushRegion(DAddr addr, u64 size) override;
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
-    void InvalidateRegion(DAddr addr, u64 size);
+    void InvalidateRegion(DAddr addr, u64 size) override;
 
     /// Notify rasterizer that CPU is trying to write this area. It returns true if the area is
     /// sensible, false otherwise, addr and size must be a valid combination
-    bool OnCPUWrite(DAddr addr, u64 size);
+    bool OnCPUWrite(DAddr addr, u64 size) override;
 
     /// Notify rasterizer that any caches of the specified region should be flushed and invalidated
-    void FlushAndInvalidateRegion(DAddr addr, u64 size);
+    void FlushAndInvalidateRegion(DAddr addr, u64 size) override;
 
 private:
     struct Impl;

@@ -25,14 +25,13 @@ class Scheduler;
 }
 } // namespace Tegra
 
-namespace Core {
-namespace Frontend {
+namespace Core::Frontend {
 class GraphicsContext;
 }
-class System;
-} // namespace Core
 
 namespace VideoCore {
+class GpuBackend;
+class GpuPlatform;
 class RasterizerInterface;
 class RendererBase;
 } // namespace VideoCore
@@ -104,7 +103,7 @@ struct SynchState final {
 /// Class used to manage the GPU thread
 class ThreadManager final {
 public:
-    explicit ThreadManager(Core::System& system_);
+    ThreadManager(VideoCore::GpuPlatform& platform_, VideoCore::GpuBackend& gpu_);
     ~ThreadManager();
 
     /// Creates and starts the GPU thread.
@@ -137,7 +136,8 @@ private:
     /// Pushes a command to be executed by the GPU thread
     u64 PushCommand(CommandData&& command_data, bool block, bool is_async);
 
-    Core::System& system;
+    VideoCore::GpuPlatform& platform;
+    VideoCore::GpuBackend& gpu;
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     SynchState state;
     std::jthread thread;

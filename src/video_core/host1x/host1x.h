@@ -23,7 +23,7 @@
 #include "video_core/memory_manager.h"
 
 namespace Core {
-class System;
+class DeviceMemory;
 } // namespace Core
 
 namespace FFmpeg {
@@ -137,12 +137,10 @@ enum class ChannelType : u32 {
 
 class Host1x {
 public:
-    explicit Host1x(Core::System& system);
+    /// @param device_memory Guest physical memory that this Host1x's device memory manager maps
+    ///                      into. Must outlive the Host1x.
+    explicit Host1x(Core::DeviceMemory& device_memory);
     ~Host1x();
-
-    Core::System& System() {
-        return system;
-    }
 
     SyncpointManager& GetSyncpointManager() {
         return syncpoint_manager;
@@ -179,7 +177,6 @@ public:
         }
     }
 
-    Core::System& system;
     SyncpointManager syncpoint_manager;
     Tegra::MaxwellDeviceMemoryManager memory_manager;
     Tegra::MemoryManager gmmu_manager;

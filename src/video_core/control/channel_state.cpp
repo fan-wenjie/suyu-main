@@ -17,24 +17,26 @@
 
 namespace Tegra::Control {
 
-ChannelState::Payload::Payload(Core::System& system, MemoryManager& memory_manager, ChannelState& channel_state)
-    : maxwell_3d(memory_manager)
+ChannelState::Payload::Payload(VideoCore::GpuPlatform& platform, VideoCore::GpuBackend& gpu,
+                               MemoryManager& memory_manager, ChannelState& channel_state)
+    : maxwell_3d(memory_manager, platform)
     , fermi_2d(memory_manager)
     , kepler_compute(memory_manager)
     , maxwell_dma(memory_manager)
     , kepler_memory(memory_manager)
     , nv01_timer(memory_manager)
-    , dma_pusher(system, memory_manager, channel_state)
+    , dma_pusher(platform, gpu, memory_manager, channel_state)
 {}
 
 ChannelState::ChannelState(s32 bind_id_)
     : bind_id{bind_id_}
 {}
 
-void ChannelState::Init(Core::System& system, u64 program_id_) {
+void ChannelState::Init(VideoCore::GpuPlatform& platform, VideoCore::GpuBackend& gpu,
+                        u64 program_id_) {
     ASSERT(memory_manager);
     program_id = program_id_;
-    payload.emplace(system, *memory_manager, *this);
+    payload.emplace(platform, gpu, *memory_manager, *this);
     initialized = true;
 }
 

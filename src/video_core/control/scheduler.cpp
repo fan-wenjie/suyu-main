@@ -9,11 +9,11 @@
 #include "common/assert.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
-#include "video_core/gpu.h"
+#include "video_core/gpu_backend.h"
 
 namespace Tegra::Control {
 
-void Scheduler::Push(GPU& gpu, s32 channel, CommandList&& entries) {
+void Scheduler::Push(VideoCore::GpuBackend& gpu, s32 channel, CommandList&& entries) {
     std::shared_ptr<ChannelState> channel_state;
     {
         std::unique_lock lk(scheduling_guard);

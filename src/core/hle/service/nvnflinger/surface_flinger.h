@@ -54,6 +54,11 @@ public:
 private:
     Display* FindDisplay(u64 display_id);
 
+    /// Split-mode stand-in for ComposeLocked(): nvdisp_disp0 lives in suyu_gfx, so the buffers
+    /// are recycled without being presented. Keeps the guest's BufferQueue producers unblocked.
+    bool ComposeDisplayRemote(s32* out_swap_interval, f32* out_compose_speed_scale,
+                              Display& display);
+
 public:
     // TODO: these don't belong here
     void CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id);

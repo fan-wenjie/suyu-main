@@ -4,8 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <atomic>
+#include <cstring>
 #include <random>
 
+#include "common/logging.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_system_resource.h"
@@ -136,8 +140,89 @@ Result AllocNvMapHandle(Nvidia::Devices::nvmap& nvmap, u32 handle, Common::Proce
     R_SUCCEED();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Split-mode nvmap access.
+//
+// Module::GetDevice<Devices::nvmap>() reads this process' open_files table, which is empty in
+// remote mode: /dev/nvmap lives in suyu_gfx. The guest-visible ioctls are forwarded by
+// Module::Ioctl1() instead, which also appends the guest VA -> PA translation that nvmap IocAlloc
+// needs. The parameter blocks below are the in-process device's own structures, so the wire bytes
+// are identical to what the single-process nvmap device consumes.
+// ---------------------------------------------------------------------------------------------
+
+Nvidia::Ioctl MakeNvmapIoctl(u32 command, u32 size) {
+    Nvidia::Ioctl ioctl{};
+    ioctl.raw = (command & 0xFFu) | (0x01u << 8) | ((size & 0x3FFFu) << 16) | (1u << 30) |
+                (1u << 31);
+    return ioctl;
+}
+
+template <typename Params>
+Nvidia::NvResult InvokeNvmapIoctl(Nvidia::Module& nvdrv, Nvidia::DeviceFD nvmap_fd, u32 command,
+                                  Params& params) {
+    std::array<u8, sizeof(Params)> input{};
+    std::memcpy(input.data(), &params, sizeof(Params));
+
+    std::array<u8, sizeof(Params)> output{};
+    const Nvidia::NvResult result =
+        nvdrv.Ioctl1(nvmap_fd, MakeNvmapIoctl(command, static_cast<u32>(sizeof(Params))), input,
+                     output);
+    if (result == Nvidia::NvResult::Success) {
+        std::memcpy(&params, output.data(), sizeof(Params));
+    }
+    return result;
+}
+
+Result CreateNvMapHandleRemote(u32* out_nv_map_handle, Nvidia::Module& nvdrv,
+                               Nvidia::DeviceFD nvmap_fd, u32 size) {
+    Nvidia::Devices::nvmap::IocCreateParams create_params{
+        .size = size,
+        .handle = 0,
+    };
+    R_UNLESS(InvokeNvmapIoctl(nvdrv, nvmap_fd, 0x1, create_params) == Nvidia::NvResult::Success,
+             VI::ResultOperationFailed);
+    R_UNLESS(create_params.handle != 0, VI::ResultOperationFailed);
+    *out_nv_map_handle = create_params.handle;
+    R_SUCCEED();
+}
+
+Result AllocNvMapHandleRemote(u32 handle, Nvidia::Module& nvdrv, Nvidia::DeviceFD nvmap_fd,
+                              Common::ProcessAddress buffer) {
+    Nvidia::Devices::nvmap::IocAllocParams alloc_params{
+        .handle = handle,
+        .heap_mask = 0,
+        .flags = {},
+        .align = 0,
+        .kind = 0,
+        .address = GetInteger(buffer),
+    };
+    R_UNLESS(InvokeNvmapIoctl(nvdrv, nvmap_fd, 0x4, alloc_params) == Nvidia::NvResult::Success,
+             VI::ResultOperationFailed);
+    R_SUCCEED();
+}
+
+Result FreeNvMapHandleRemote(u32 handle, Nvidia::Module& nvdrv, Nvidia::DeviceFD nvmap_fd) {
+    Nvidia::Devices::nvmap::IocFreeParams free_params{
+        .handle = handle,
+    };
+    R_UNLESS(InvokeNvmapIoctl(nvdrv, nvmap_fd, 0x5, free_params) == Nvidia::NvResult::Success,
+             VI::ResultOperationFailed);
+    R_SUCCEED();
+}
+
 Result AllocateHandleForBuffer(u32* out_handle, Nvidia::Module& nvdrv, Nvidia::DeviceFD nvmap_fd,
                                Common::ProcessAddress buffer, u32 size) {
+    // In remote mode the device object is in the frontend; ask Module to forward the ioctls.
+    if (nvdrv.IsRemote()) {
+        R_TRY(CreateNvMapHandleRemote(out_handle, nvdrv, nvmap_fd, size));
+
+        ON_RESULT_FAILURE {
+            R_ASSERT(FreeNvMapHandleRemote(*out_handle, nvdrv, nvmap_fd));
+        };
+
+        R_RETURN(AllocNvMapHandleRemote(*out_handle, nvdrv, nvmap_fd, buffer));
+    }
+
     // Get the nvmap device.
     auto nvmap = nvdrv.GetDevice<Nvidia::Devices::nvmap>(nvmap_fd);
     ASSERT(nvmap != nullptr);
@@ -155,6 +240,11 @@ Result AllocateHandleForBuffer(u32* out_handle, Nvidia::Module& nvdrv, Nvidia::D
 }
 
 void FreeHandle(u32 handle, Nvidia::Module& nvdrv, Nvidia::DeviceFD nvmap_fd) {
+    if (nvdrv.IsRemote()) {
+        R_ASSERT(FreeNvMapHandleRemote(handle, nvdrv, nvmap_fd));
+        return;
+    }
+
     auto nvmap = nvdrv.GetDevice<Nvidia::Devices::nvmap>(nvmap_fd);
     ASSERT(nvmap != nullptr);
 
@@ -242,8 +332,7 @@ Result SharedBufferManager::CreateSession(Kernel::KProcess* owner_process, u64* 
     auto [it, was_emplaced] = m_sessions.emplace(aruid, SharedBufferSession{});
     auto& session = it->second;
 
-    auto& container = m_nvdrv->GetContainer();
-    session.session_id = container.OpenSession(owner_process);
+    session.session_id = m_nvdrv->OpenSession(owner_process);
     session.nvmap_fd = m_nvdrv->Open("/dev/nvmap", session.session_id);
 
     // Create an nvmap handle for the buffer and assign the memory to it.
@@ -297,8 +386,7 @@ void SharedBufferManager::DestroySession(Kernel::KProcess* owner_process) {
     m_nvdrv->Close(session.nvmap_fd);
 
     // Close session.
-    auto& container = m_nvdrv->GetContainer();
-    container.CloseSession(session.session_id);
+    m_nvdrv->CloseSession(session.session_id);
 
     // Erase.
     m_sessions.erase(it);
@@ -422,9 +510,21 @@ Result SharedBufferManager::WriteAppletCaptureBuffer(bool* out_was_written, s32*
             e++;
         }
 
-        m_system.GPU().Host1x().MemoryManager().ApplyOpOnPointer(start, scratch, [&](DAddr addr) {
-            m_system.GPU().InvalidateRegion(addr, end - start);
-        });
+        if (!m_nvdrv->IsRemote()) {
+            m_system.GPU().Host1x().MemoryManager().ApplyOpOnPointer(
+                start, scratch,
+                [&](DAddr addr) { m_system.GPU().InvalidateRegion(addr, end - start); });
+        } else {
+            // Host1x lives in suyu_gfx; there is no local GMMU to invalidate. The bytes above are
+            // still written into the shared DeviceMemory backing, which is what the frontend
+            // reads. Report the omission once instead of aborting on RemoteGpuBackend::Host1x().
+            static std::atomic_bool reported{false};
+            if (!reported.exchange(true, std::memory_order_relaxed)) {
+                LOG_WARNING(Service_VI,
+                            "split mode: skipping local Host1x invalidation for the applet "
+                            "capture buffer");
+            }
+        }
     }
 
     *out_was_written = true;

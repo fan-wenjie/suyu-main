@@ -15,12 +15,9 @@
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
-#include "core/core.h"
-#include "core/core_timing.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/service/nvdrv/nvdata.h"
-#include "core/perf_stats.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
@@ -31,6 +28,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_platform.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
@@ -41,12 +39,19 @@
 namespace Tegra {
 
 struct GPU::Impl {
-    explicit Impl(Core::System& system_, bool is_async_, bool use_nvdec_)
-        : system{system_}
+    explicit Impl(VideoCore::GpuPlatform& platform_, VideoCore::GpuBackend& gpu_,
+                  Core::DeviceMemory& device_memory_, bool is_async_, bool use_nvdec_)
+        // Host1x is declared (and therefore constructed) first: everything else in this struct
+        // is free to depend on it, and it must outlive every one of those members too. The
+        // parameters are used instead of the members because those members are initialised
+        // after `host1x`.
+        : host1x{std::make_unique<Tegra::Host1x::Host1x>(device_memory_)}
+        , platform{platform_}
+        , gpu{gpu_}
         , use_nvdec{use_nvdec_}
         , shader_notify()
         , is_async{is_async_}
-        , gpu_thread{system_}
+        , gpu_thread{platform_, gpu_}
     {}
 
     ~Impl() {
@@ -105,7 +110,7 @@ struct GPU::Impl {
     }
 
     void InitChannel(Control::ChannelState& to_init, u64 program_id) {
-        to_init.Init(system, program_id);
+        to_init.Init(platform, gpu, program_id);
         to_init.BindRasterizer(renderer->ReadRasterizer());
         renderer->ReadRasterizer()->InitializeChannel(to_init);
     }
@@ -121,8 +126,8 @@ struct GPU::Impl {
     /// Binds a renderer to the GPU.
     void BindRenderer(std::unique_ptr<VideoCore::RendererBase> renderer_) {
         renderer = std::move(renderer_);
-        system.Host1x().memory_manager.BindInterface(renderer->ReadRasterizer());
-        system.Host1x().gmmu_manager.BindRasterizer(renderer->ReadRasterizer());
+        host1x->memory_manager.BindInterface(renderer->ReadRasterizer());
+        host1x->gmmu_manager.BindRasterizer(renderer->ReadRasterizer());
     }
 
     /// Flush all current written commands into the host GPU for execution.
@@ -135,7 +140,7 @@ struct GPU::Impl {
         std::function<void(PAddr, size_t)> callback_writes([this](PAddr address, size_t size) {
             renderer->ReadRasterizer()->OnCacheInvalidation(address, size);
         });
-        system.GatherGPUDirtyMemory(callback_writes);
+        platform.GatherGPUDirtyMemory(callback_writes);
     }
 
     /// Signal the ending of command list.
@@ -180,19 +185,13 @@ struct GPU::Impl {
     }
 
     [[nodiscard]] u64 GetTicks() const {
-        u64 gpu_tick = system.CoreTiming().GetGPUTicks();
-        Settings::GpuOverclock overclock = Settings::values.fast_gpu_time.GetValue();
-
-        if (Settings::values.use_fast_gpu_time.GetValue() &&
-            overclock != Settings::GpuOverclock::Normal) {
-            gpu_tick /= 256 * u64(overclock);
-        }
-
-        return gpu_tick;
+        // The platform owns the guest-visible GPU time base, including the user's GPU overclock
+        // conversion, so this is a plain forward.
+        return platform.GetGPUTicks();
     }
 
     void RendererFrameEndNotify() {
-        system.GetPerfStats().EndGameFrame();
+        platform.EndGameFrame();
     }
 
     /// Performs any additional setup necessary in order to begin GPU emulation.
@@ -275,7 +274,7 @@ struct GPU::Impl {
             }
         }
         const auto wait_fence = RequestSyncOperation([this, current_request_counter, &layers, &fences, num_fences] {
-            auto& syncpoint_manager = system.Host1x().GetSyncpointManager();
+            auto& syncpoint_manager = host1x->GetSyncpointManager();
             if (num_fences == 0) {
                 renderer->Composite(layers);
             }
@@ -308,7 +307,20 @@ struct GPU::Impl {
         return out;
     }
 
-    Core::System& system;
+    /// Host1x is the other half of this GPU (GMMU/SMMU are its address translation units), so the
+    /// backend owns it. Declared first so that it is constructed before, and destroyed after,
+    /// every member that reaches into it -- in particular `renderer`, whose teardown still walks
+    /// channels and frees syncpoints.
+    std::unique_ptr<Tegra::Host1x::Host1x> host1x;
+
+    /// Host services (power state, ticks, perf stats, dirty memory, host thread registration).
+    /// Owned by the emulator core, outlives the GPU.
+    VideoCore::GpuPlatform& platform;
+
+    /// This backend, as a backend. The GPU thread and the DMA pusher drive it (FlushCommands,
+    /// TickWork, RequestFlush, ...); those are self-calls, not platform services, so they go
+    /// through the GPU handle rather than through `platform`.
+    VideoCore::GpuBackend& gpu;
 
     std::unique_ptr<VideoCore::RendererBase> renderer;
     const bool use_nvdec;
@@ -351,8 +363,9 @@ struct GPU::Impl {
     std::mutex request_swap_mutex;
 };
 
-GPU::GPU(Core::System& system, bool is_async, bool use_nvdec)
-    : impl{std::make_unique<Impl>(system, is_async, use_nvdec)}
+GPU::GPU(VideoCore::GpuPlatform& platform, Core::DeviceMemory& device_memory, bool is_async,
+         bool use_nvdec)
+    : impl{std::make_unique<Impl>(platform, *this, device_memory, is_async, use_nvdec)}
 {}
 
 GPU::~GPU() = default;
@@ -413,12 +426,12 @@ void GPU::TickWork() {
 
 /// Gets a mutable reference to the Host1x interface
 Host1x::Host1x& GPU::Host1x() {
-    return impl->system.Host1x();
+    return *impl->host1x;
 }
 
 /// Gets an immutable reference to the Host1x interface.
 const Host1x::Host1x& GPU::Host1x() const {
-    return impl->system.Host1x();
+    return *impl->host1x;
 }
 
 Engines::Maxwell3D& GPU::Maxwell3D() {
