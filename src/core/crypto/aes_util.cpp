@@ -108,6 +108,10 @@ Crypto::AESCipher<Key>::AESCipher(Key key, Mode mode) : ctx(std::make_unique<Cip
 
     EVP_CIPHER_CTX_set_padding(ctx->encryption_context, 0);
     EVP_CIPHER_CTX_set_padding(ctx->decryption_context, 0);
+
+    // The dedicated backend process (protobuf IPC) change dropped this state reset; without it
+    // Transcode()/SetIV() silently degrade to memcpy/no-op. Reached only on success (fatal above).
+    ctx->initialized = true;
 }
 
 template <typename Key>
