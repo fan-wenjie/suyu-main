@@ -167,6 +167,34 @@ public:
     u8* GetPointer(Common::ProcessAddress vaddr);
     u8* GetPointerSilent(Common::ProcessAddress vaddr);
 
+    /**
+     * Translates one guest virtual address into the raw physical offset that the GPU's
+     * DeviceMemoryManager uses as its page-table key.
+     *
+     * This is deliberately the *narrow* entry point the P5 split needs: the caller (nvdrv, while
+     * forwarding an ioctl to the gfx process) only needs "which byte of guest DRAM does this VA
+     * name", and must not learn about page tables, KProcess or the 0x80000000 device-memory bias.
+     * The returned value is exactly `Core::DeviceMemory::GetRawPhysicalAddr(GetPointerSilent(va))`,
+     * i.e. the same number `DeviceMemoryManager::Map` stores in `tracked_entries`.
+     *
+     * @returns The raw physical offset, or std::nullopt when the address is not mapped or has no
+     *          host backing (GPU-exclusive pages, unmapped holes, or a null page table).
+     */
+    [[nodiscard]] std::optional<PAddr> GetRawPhysicalAddress(Common::ProcessAddress vaddr);
+
+    /**
+     * Translates a guest virtual range into one raw physical offset per 4 KiB page, in order.
+     *
+     * The range need not be physically contiguous: guest pages are independent, and the whole
+     * point of this call is to hand the gfx process a page list instead of a page table. Returns
+     * std::nullopt as soon as any page in the range fails GetRawPhysicalAddress().
+     *
+     * @param base Guest virtual address of the first page. Must be page aligned.
+     * @param size Size of the range in bytes. Must be page aligned.
+     */
+    [[nodiscard]] std::optional<std::vector<PAddr>> GetRawPhysicalPageList(
+        Common::ProcessAddress base, u64 size);
+
     template <typename T>
     T* GetPointer(Common::ProcessAddress vaddr) {
         return reinterpret_cast<T*>(GetPointer(vaddr));

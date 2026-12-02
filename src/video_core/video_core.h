@@ -39,14 +39,22 @@ class GpuPlatform;
                                                     Core::DeviceMemory& device_memory);
 
 /**
- * Creates a GPU backend that forwards every GpuBackend call to a GPU living in another process.
+ * Creates a GPU backend that forwards the calls the split process model can carry to a GPU living
+ * in `suyu_gfx.exe`.
  *
- * P1 only reserves the entry point: the transport (P3) and the frontend process (P4) do not exist
- * yet, so this logs an error and returns nullptr. Callers must treat nullptr as a startup failure,
- * exactly like a failed CreateGPU().
+ * P4 implements exactly four of the 42 GpuBackend methods over the channel: RequestComposite
+ * (method 1001), GetAppletCaptureBuffer (1002), GetTicks (a local counter until P5 shares the
+ * frontend's state block) and NotifyShutdown/destructor (method 0). Every other still-local method
+ * is documented and handled per its BackendBoundary tag in gpu_backend_remote.h.
  *
- * @param channel Transport endpoint the frontend process is listening on.
- * @param build_id Build id of the running application, used to key the frontend's shader cache.
+ * The frontend must already be running and serving `channel` when this is called; the call is the
+ * client half of the handshake and fails after the transport's connect timeout if it is not.
+ *
+ * @param channel Channel name the frontend was started with (`--gfx-channel`).
+ * @param build_id Build id of the running application. P4 only logs it; P5 keys the frontend's
+ *                 shader cache on it.
+ * @returns The proxy, or nullptr when the frontend is unreachable. Callers must treat nullptr as a
+ *          startup failure, exactly like a failed CreateGPU().
  */
 [[nodiscard]] std::unique_ptr<GpuBackend> CreateRemoteGPU(const std::string& channel,
                                                           const std::array<u8, 0x20>& build_id);

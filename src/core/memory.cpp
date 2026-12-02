@@ -964,9 +964,41 @@ u8* Memory::GetPointerSilent(Common::ProcessAddress vaddr) {
     return impl->GetPointerSilent(vaddr);
 }
 
+std::optional<PAddr> Memory::GetRawPhysicalAddress(Common::ProcessAddress vaddr) {
+    // GetPointerSilent is the same lookup DeviceMemoryManager::Map performs, so this returns
+    // exactly the number Map would store in tracked_entries: it stays correct for the GPU-tracked
+    // and debug-page cases that return nullptr, and it never invents a physical address for an
+    // unmapped page.
+    const u8* const ptr = GetPointerSilent(vaddr);
+    if (ptr == nullptr) {
+        return std::nullopt;
+    }
+    return system.DeviceMemory().GetRawPhysicalAddr(ptr);
+}
+
+std::optional<std::vector<PAddr>> Memory::GetRawPhysicalPageList(Common::ProcessAddress base,
+                                                                 u64 size) {
+    const u64 start = GetInteger(base);
+    if ((start & YUZU_PAGEMASK) != 0 || (size & YUZU_PAGEMASK) != 0) {
+        return std::nullopt;
+    }
+
+    std::vector<PAddr> pages;
+    pages.reserve(static_cast<std::size_t>(size >> YUZU_PAGEBITS));
+    for (u64 offset = 0; offset < size; offset += YUZU_PAGESIZE) {
+        const auto physical = GetRawPhysicalAddress(Common::ProcessAddress(start + offset));
+        if (!physical) {
+            return std::nullopt;
+        }
+        pages.push_back(*physical);
+    }
+    return pages;
+}
+
 const u8* Memory::GetPointer(Common::ProcessAddress vaddr) const {
     return impl->GetPointer(vaddr);
 }
+
 
 u8 Memory::Read8(const Common::ProcessAddress addr) {
     return impl->Read8(addr);

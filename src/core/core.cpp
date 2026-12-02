@@ -3,12 +3,16 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <utility>
 
 #include "game_settings.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -68,7 +72,81 @@
 #include "video_core/renderer_base.h"
 #include "video_core/video_core.h"
 
+#ifdef _WIN32
+// CreateProcessW() drives the split GPU path (SUYU_GFX_PROCESS). Deliberately included after the
+// project headers, like main.cpp does: windows.h defines a pile of unprefixed macros (ERROR, IN,
+// OUT, DELETE, CONST, interface, ...) that would otherwise rewrite the standard and project
+// headers above. NOMINMAX keeps min/max out of the C++ library, and WIN32_LEAN_AND_MEAN stops
+// windows.h from pulling in winsock.h behind asio's back.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace Core {
+
+namespace {
+
+/// Virtual address space the guest arena reserves, and therefore the size the gfx process is told
+/// to reserve for the imported guest memory. It must be at least as large as this process' own
+/// reservation; 1 << 39 is the larger of the two layouts Core::DeviceMemory can pick
+/// (device_memory.cpp: 1 << 38 with NCE, 1 << 39 otherwise). The gfx process only reserves address
+/// space with it, so an over-estimate is free. HostMemory has no accessor for its virtual size and
+/// adding one would touch src/common, which is outside P4: P5 should pass the exact value.
+[[maybe_unused]] constexpr std::size_t kGuestVirtualReserveSize = 1ULL << 39;
+
+/// Handle of the `suyu_gfx.exe` child started by the split GPU path.
+///
+/// The proxy owns the transport, not the process: the handle has to be reaped after `gpu_core` is
+/// gone, which is a different lifetime. `System::Impl` therefore declares this member before
+/// `gpu_core`, so the proxy (and the shutdown frame it sends) is destroyed first.
+class GfxChildProcess {
+public:
+    GfxChildProcess() = default;
+    ~GfxChildProcess() {
+        Shutdown();
+    }
+
+    GfxChildProcess(const GfxChildProcess&) = delete;
+    GfxChildProcess& operator=(const GfxChildProcess&) = delete;
+
+#ifdef _WIN32
+    /// Takes ownership of the process handle returned by CreateProcess().
+    void Attach(void* process_handle) {
+        handle = process_handle;
+    }
+
+    /// Waits for the child to exit, terminating it if it does not. Idempotent.
+    void Shutdown() {
+        if (handle == nullptr) {
+            return;
+        }
+        HANDLE const process = static_cast<HANDLE>(handle);
+        handle = nullptr;
+        // The proxy has already sent kRemoteGpuMethodShutdown, so a healthy frontend leaves on
+        // its own; the wait exists only so a wedged one cannot outlive the emulator.
+        if (WaitForSingleObject(process, 3000) == WAIT_TIMEOUT) {
+            LOG_WARNING(Core, "suyu_gfx did not exit within 3 s; terminating it");
+            TerminateProcess(process, 1);
+        }
+        CloseHandle(process);
+    }
+
+private:
+    void* handle{};
+#else
+    // The split GPU path is Windows-only (CreateProcess + handle inheritance); elsewhere this
+    // member exists so that System::Impl has one shape on every platform.
+    void Attach(void*) {}
+    void Shutdown() {}
+#endif
+};
+
+} // Anonymous namespace
 
 /// The emulator core's implementation of the narrow host-service interface the GPU stack sees.
 /// video_core never learns that a Core::System exists; everything it needs from the core is
@@ -311,11 +389,136 @@ struct System::Impl {
         cpu_manager.Initialize();
     }
 
+    /// P4's opt-in switch for the split GPU path. `Settings::values` has no `gfx_process_mode` yet
+    /// (adding one means touching the Qt UI), so the environment drives it: SUYU_GFX_PROCESS=1
+    /// enables it, unset / empty / "0" leaves the single-process path untouched, and any other
+    /// value is refused with a warning rather than silently enabling a half-finished path. P5 is
+    /// expected to replace this with the real setting.
+    [[nodiscard]] static bool GfxProcessModeRequested() {
+        const char* const value = std::getenv("SUYU_GFX_PROCESS");
+        if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+            return false;
+        }
+        if (std::strcmp(value, "1") != 0) {
+            LOG_WARNING(Core, "Ignoring SUYU_GFX_PROCESS='{}': only '1' enables the split GPU path",
+                        value);
+            return false;
+        }
+        return true;
+    }
+
+    /// Creates the application process' GPU. Every failure of the split path falls back to the
+    /// in-process GPU here, so a bad launch can never turn a working single-process run into a
+    /// startup failure.
+    std::unique_ptr<VideoCore::GpuBackend> CreateGpuBackend(System& system,
+                                                            Frontend::EmuWindow& emu_window) {
+        // Always derived from this call, never carried over from a previous load.
+        using_remote_gpu = false;
+        if (GfxProcessModeRequested()) {
+            if (auto remote = TryCreateRemoteGpu(system)) {
+                using_remote_gpu = true;
+                return remote;
+            }
+            LOG_WARNING(Core, "SUYU_GFX_PROCESS is set but the split GPU path failed; "
+                              "starting the in-process GPU instead");
+        }
+        return VideoCore::CreateGPU(emu_window, gpu_platform, *device_memory);
+    }
+
+    /// Spawns `suyu_gfx.exe` and attaches the proxy to it. Returns nullptr on any failure, which
+    /// the caller turns into the in-process fallback; the child, if it was started at all, is
+    /// reaped before returning.
+    std::unique_ptr<VideoCore::GpuBackend> TryCreateRemoteGpu(System& system) {
+#ifdef _WIN32
+        // The frontend maps the very same guest physical memory, so the arena must be shareable.
+        const Common::BackingDescriptor backing = device_memory->buffer.ExportBacking();
+        if (backing.native_handle == nullptr || backing.size == 0) {
+            LOG_ERROR(Core, "The guest memory arena has no shareable backing store; suyu_gfx "
+                            "cannot map it");
+            return nullptr;
+        }
+
+        // The frontend is expected next to the emulator binary, like any other runtime component.
+        const std::filesystem::path exe_path = Common::FS::GetExeDirectory() / L"suyu_gfx.exe";
+        if (!Common::FS::IsFile(exe_path)) {
+            LOG_ERROR(Core, "suyu_gfx.exe was not found next to the emulator ('{}')",
+                      Common::FS::PathToUTF8String(exe_path));
+            return nullptr;
+        }
+
+        // Unique per launch: a relaunch must not collide with the pipe instance of a frontend that
+        // has not finished exiting yet. Channel names allow [A-Za-z0-9_.-] only.
+        static std::atomic<u32> launch_index{};
+        const std::string channel_name =
+            fmt::format("suyu_gfx_{}_{}", ::GetCurrentProcessId(),
+                        launch_index.fetch_add(1, std::memory_order_relaxed));
+
+        // The frontend receives the section handle by value on its command line, so the handle has
+        // to be inheritable across CreateProcess() and only across it: leaving a host-owned handle
+        // inheritable would leak it into every child the UI spawns later.
+        HANDLE const backing_handle = static_cast<HANDLE>(backing.native_handle);
+        if (SetHandleInformation(backing_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ==
+            FALSE) {
+            LOG_ERROR(Core, "Failed to make the guest memory handle inheritable (error {})",
+                      GetLastError());
+            return nullptr;
+        }
+
+        // Launch contract shared with the frontend; the numbers are u64 decimals. The channel name
+        // is restricted to [A-Za-z0-9_.-] by the transport, so a byte-wise widening is exact.
+        const std::wstring command_line =
+            L"\"" + exe_path.wstring() + L"\" --gfx-channel " +
+            std::wstring(channel_name.begin(), channel_name.end()) + L" --gfx-backing " +
+            std::to_wstring(reinterpret_cast<u64>(backing_handle)) + L" --gfx-backing-size " +
+            std::to_wstring(static_cast<u64>(backing.size)) + L" --gfx-virtual-size " +
+            std::to_wstring(static_cast<u64>(kGuestVirtualReserveSize));
+
+        STARTUPINFOW startup_info{};
+        startup_info.cb = sizeof(startup_info);
+        PROCESS_INFORMATION process_info{};
+        // CreateProcessW() may write into the command line buffer, so it cannot be a temporary.
+        std::wstring mutable_command_line = command_line;
+        // P4's frontend is headless, so its console must not pop up; P6 adds a real window and can
+        // drop CREATE_NO_WINDOW.
+        const BOOL created =
+            CreateProcessW(exe_path.c_str(), mutable_command_line.data(), nullptr, nullptr,
+                           /*bInheritHandles=*/TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                           &startup_info, &process_info);
+        const DWORD create_error = created != FALSE ? 0 : GetLastError();
+        // Restore the handle's flag whether or not the spawn worked.
+        SetHandleInformation(backing_handle, HANDLE_FLAG_INHERIT, 0);
+        if (created == FALSE) {
+            LOG_ERROR(Core, "Failed to start suyu_gfx.exe (error {})", create_error);
+            return nullptr;
+        }
+        CloseHandle(process_info.hThread);
+        gfx_child.Attach(process_info.hProcess);
+        LOG_INFO(Core, "Started suyu_gfx.exe (pid {}) on channel '{}'", process_info.dwProcessId,
+                 channel_name);
+
+        auto remote =
+            VideoCore::CreateRemoteGPU(channel_name, system.GetApplicationProcessBuildID());
+        if (!remote) {
+            LOG_ERROR(Core, "suyu_gfx started but did not answer on channel '{}'; stopping it",
+                      channel_name);
+            gfx_child.Shutdown();
+            return nullptr;
+        }
+        return remote;
+#else
+        (void)system;
+        LOG_WARNING(Core,
+                    "SUYU_GFX_PROCESS is set, but the split GPU path is only implemented on "
+                    "Windows");
+        return nullptr;
+#endif
+    }
+
     SystemResultStatus SetupForApplicationProcess(System& system, Frontend::EmuWindow& emu_window) {
         // The GPU backend owns Host1x (and therefore the GMMU/SMMU), so creating the GPU creates
         // the Host1x instance too. There is no separate host1x_core member any more.
         LOG_INFO(Core, "SetupForApplicationProcess: CreateGPU (owns Host1x)");
-        gpu_core = VideoCore::CreateGPU(emu_window, gpu_platform, *device_memory);
+        gpu_core = CreateGpuBackend(system, emu_window);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
         LOG_INFO(Core, "SetupForApplicationProcess: CreateGPU done");
@@ -457,7 +660,16 @@ struct System::Impl {
             LOG_ERROR(Core, "Failed to find program id for ROM");
         }
 
-        GameSettings::LoadOverrides(program_id, gpu_core->Renderer());
+        // The environment (renderer vendor and OS) has to be read from the renderer's own process.
+        // In split mode the renderer lives in suyu_gfx, so this process cannot apply per-game
+        // overrides; P5 forwards the vendor string over the channel. Logged instead of silently
+        // skipped so a missing override in split mode is explainable from the log.
+        if (using_remote_gpu) {
+            LOG_WARNING(Core, "Split GPU mode: per-game overrides are not applied, the renderer "
+                              "lives in suyu_gfx");
+        } else {
+            GameSettings::LoadOverrides(program_id, gpu_core->Renderer());
+        }
         if (auto room_member = Network::GetRoomMember().lock()) {
             Network::GameInfo game_info;
             game_info.name = name;
@@ -499,6 +711,11 @@ struct System::Impl {
         app_loader.reset();
         audio_core.reset();
         gpu_core.reset();
+        // Destroying the proxy above sent kRemoteGpuMethodShutdown and dropped the channel; this
+        // waits for the gfx process to follow (and terminates it if it does not). No-op unless the
+        // split path was used.
+        gfx_child.Shutdown();
+        using_remote_gpu = false;
         perf_stats.reset();
         cpu_manager.Shutdown();
         debugger.reset();
@@ -569,7 +786,12 @@ struct System::Impl {
     /// Host services handed to the GPU stack. Declared before `gpu_core` so that it outlives the
     /// GPU backend that references it.
     SystemGpuPlatform gpu_platform;
+    /// Child process of the split GPU path. Declared before `gpu_core` so that the proxy -- and
+    /// the shutdown frame it sends -- is destroyed before the child is reaped.
+    GfxChildProcess gfx_child;
     std::unique_ptr<VideoCore::GpuBackend> gpu_core;
+    /// True only while `gpu_core` is the remote proxy. Never set on the single-process path.
+    bool using_remote_gpu{};
 
     std::array<Core::GPUDirtyMemoryManager, Core::Hardware::NUM_CPU_CORES> gpu_dirty_memory_managers;
     std::vector<std::vector<u8>> user_channel;
@@ -1087,7 +1309,14 @@ void System::ApplySettings() {
     impl->RefreshTime(*this);
 
     if (IsPoweredOn()) {
-        Renderer().RefreshBaseSettings();
+        // In split mode the renderer lives in suyu_gfx, so there is nothing here to refresh and
+        // asking the proxy for it would abort. P5 forwards settings over the channel.
+        if (impl->using_remote_gpu) {
+            LOG_DEBUG(Core,
+                      "ApplySettings: renderer settings are not forwarded in split GPU mode");
+        } else {
+            Renderer().RefreshBaseSettings();
+        }
     }
 }
 

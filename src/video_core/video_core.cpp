@@ -15,6 +15,7 @@
 #include "core/frontend/graphics_context.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_backend.h"
+#include "video_core/gpu_backend_remote.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/renderer_base.h"
@@ -89,12 +90,11 @@ std::unique_ptr<GpuBackend> CreateGPU(Core::Frontend::EmuWindow& emu_window,
 
 std::unique_ptr<GpuBackend> CreateRemoteGPU(const std::string& channel,
                                             const std::array<u8, 0x20>& build_id) {
-    // P1 reserves the entry point only: the transport (P3) and the frontend process (P4) that would
-    // serve this proxy do not exist yet, so there is nothing to connect to.
-    (void)channel;
-    (void)build_id;
-    LOG_ERROR(HW_GPU, "Remote GPU backend not implemented yet");
-    return nullptr;
+    // The gfx process has to be running already: creating the transport is the client half of the
+    // handshake, and the frontend is the half that publishes the channel name. A nullptr here
+    // means "the frontend is not there", which callers treat exactly like a failed CreateGPU();
+    // RemoteGpuBackend::Create() logs the reason.
+    return RemoteGpuBackend::Create(channel, build_id);
 }
 
 } // namespace VideoCore

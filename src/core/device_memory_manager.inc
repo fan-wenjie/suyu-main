@@ -257,6 +257,73 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
 }
 
 template <typename Traits>
+bool DeviceMemoryManager<Traits>::MapRawPages(DAddr address, std::span<const PAddr> pages) {
+    if (pages.empty()) {
+        return false;
+    }
+
+    const size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
+    const size_t num_pages = pages.size();
+    const size_t tracked_pages = tracked_entries.size();
+    const size_t physical_pages = compressed_device_addr.size();
+
+    // Validate the whole request before touching the table: a half-applied mapping would leave
+    // the device address space in a state no Unmap() could describe.
+    if (start_page_d >= tracked_pages || num_pages > tracked_pages - start_page_d) {
+        LOG_ERROR(HW_Memory, "MapRawPages: DAddr {:#X} + {} pages is outside the device AS",
+                  address, num_pages);
+        return false;
+    }
+    for (const PAddr page : pages) {
+        if ((page & page_mask) != 0) {
+            LOG_ERROR(HW_Memory, "MapRawPages: unaligned physical page {:#X}", page);
+            return false;
+        }
+        if ((page >> page_bits) >= physical_pages) {
+            LOG_ERROR(HW_Memory,
+                      "MapRawPages: physical page {:#X} is outside the {} page physical table "
+                      "(the two processes disagree about the guest memory layout?)",
+                      page >> page_bits, physical_pages);
+            return false;
+        }
+    }
+
+    std::scoped_lock lk(mapping_guard);
+    for (size_t i = 0; i < num_pages; i++) {
+        const u32 phys_addr = static_cast<u32>(pages[i] >> page_bits) + 1U;
+        tracked_entries[start_page_d + i].compressed_physical_ptr = phys_addr;
+        // There is no guest VA in this process: leave the CPU backing empty so the cache-count
+        // bookkeeping skips these pages instead of dereferencing an address it does not own.
+        tracked_entries[start_page_d + i].cpu_backing_address = 0;
+        const u32 base_dev = compressed_device_addr[phys_addr - 1U];
+        const u32 new_dev = static_cast<u32>(start_page_d + i);
+        if (base_dev == 0) [[likely]] {
+            compressed_device_addr[phys_addr - 1U] = new_dev;
+            continue;
+        }
+        u32 start_id = base_dev & MULTI_MASK;
+        if ((base_dev >> MULTI_FLAG_BITS) == 0) {
+            start_id = impl->multi_dev_address.Register(base_dev);
+            compressed_device_addr[phys_addr - 1U] = MULTI_FLAG | start_id;
+        }
+        impl->multi_dev_address.Register(new_dev, start_id);
+    }
+
+    // Same meaning as the counters TrackContinuityImpl() writes, derived from the page list:
+    // entry i covers `continuity` pages starting at i, all physically contiguous.
+    tracked_entries[start_page_d + num_pages - 1].continuity_tracker = 1;
+    for (size_t i = num_pages - 1; i > 0; i--) {
+        const bool contiguous = pages[i] == pages[i - 1] + page_size;
+        const u32 next = tracked_entries[start_page_d + i].continuity_tracker;
+        tracked_entries[start_page_d + i - 1].continuity_tracker =
+            contiguous ? next + 1U : 1U;
+    }
+
+    t_slot = {};
+    return true;
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
