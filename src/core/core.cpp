@@ -3,10 +3,17 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "game_settings.h"
 #include "audio_core/audio_core.h"
@@ -27,6 +34,7 @@
 #include "core/debugger/debugger.h"
 #include "core/device_memory.h"
 #include "core/file_sys/fs_filesystem.h"
+#include "core/frontend/emu_window.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
@@ -85,6 +93,30 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+// POSIX process management for the split GPU path (D13). The child is started with fork+execve
+// rather than posix_spawn because PR_SET_PDEATHSIG has to be set before exec; see
+// docs/d13-multiplatform-process.md §3.2 and §6.4.
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+#endif
+
+#if defined(__ANDROID__)
+// Implemented by the Android app image (src/android/app/src/main/jni/main.cpp). It returns the
+// inherited write end of the socketpair the UI process reads presented AHardwareBuffer handles
+// from. Weak so that Android builds without the app entry point (the libretro core) still link;
+// without it the GPU process stays headless.
+extern "C" int suyu_android_gfx_surface_fd() __attribute__((weak));
 #endif
 
 namespace Core {
@@ -99,11 +131,15 @@ namespace {
 /// adding one would touch src/common, which is outside P4: P5 should pass the exact value.
 [[maybe_unused]] constexpr std::size_t kGuestVirtualReserveSize = 1ULL << 39;
 
-/// Handle of the `suyu_gfx.exe` child started by the split GPU path.
+/// Handle/pid of the `suyu_gfx` child started by the split GPU path.
 ///
-/// The proxy owns the transport, not the process: the handle has to be reaped after `gpu_core` is
+/// The proxy owns the transport, not the process: the child has to be reaped after `gpu_core` is
 /// gone, which is a different lifetime. `System::Impl` therefore declares this member before
 /// `gpu_core`, so the proxy (and the shutdown frame it sends) is destroyed first.
+///
+/// The three phases -- Attach / IsAlive / Shutdown -- are the same on every platform; only the
+/// primitive differs (process handle on Windows, pid elsewhere). D13 replaced the Windows-only
+/// stub and the Toolhelp32 process scan with this one object.
 class GfxChildProcess {
 public:
     GfxChildProcess() = default;
@@ -118,6 +154,16 @@ public:
     /// Takes ownership of the process handle returned by CreateProcess().
     void Attach(void* process_handle) {
         handle = process_handle;
+    }
+
+    /// True while the child is still running. False before a child was attached, after it exited,
+    /// and after Shutdown() reaped it -- the watchdog must never stop emulation for a child this
+    /// process already knows is gone.
+    bool IsAlive() {
+        if (handle == nullptr) {
+            return false;
+        }
+        return WaitForSingleObject(static_cast<HANDLE>(handle), 0) == WAIT_TIMEOUT;
     }
 
     /// Waits for the child to exit, terminating it if it does not. Idempotent.
@@ -139,10 +185,83 @@ public:
 private:
     void* handle{};
 #else
-    // The split GPU path is Windows-only (CreateProcess + handle inheritance); elsewhere this
-    // member exists so that System::Impl has one shape on every platform.
-    void Attach(void*) {}
-    void Shutdown() {}
+    /// Takes ownership of the pid returned by fork(). Ownership means waitpid() is called exactly
+    /// once, either from IsAlive() or from Shutdown().
+    void Attach(int process_id) {
+        std::scoped_lock lock{mutex};
+        pid = process_id;
+        reaped = process_id <= 0;
+    }
+
+    /// True while the child is still running. Reaps a child that has exited, so a later
+    /// Shutdown() never waits on a recycled pid. Called from the frontend's watchdog thread, hence
+    /// the lock: Attach()/Shutdown() run on the emulation thread.
+    bool IsAlive() {
+        std::scoped_lock lock{mutex};
+        if (pid <= 0 || reaped) {
+            return false;
+        }
+        for (;;) {
+            int status = 0;
+            const pid_t result = ::waitpid(pid, &status, WNOHANG);
+            if (result == pid) {
+                // Exited, and reaped here.
+                reaped = true;
+                return false;
+            }
+            if (result == 0) {
+                return true;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            // ECHILD (already reaped elsewhere) or any other error: the pid cannot be observed
+            // any more, so a broken waitpid must not keep a dead child "alive" in the watchdog.
+            reaped = true;
+            return false;
+        }
+    }
+
+    /// Waits for the child to exit, killing it if it does not. Idempotent.
+    void Shutdown() {
+        std::scoped_lock lock{mutex};
+        if (pid <= 0) {
+            return;
+        }
+        if (!reaped) {
+            // The proxy has already sent kRemoteGpuMethodShutdown, so a healthy frontend leaves on
+            // its own; the wait exists only so a wedged one cannot outlive the emulator.
+            constexpr int kWaitMs = 3000;
+            constexpr int kStepMs = 10;
+            for (int waited = 0; waited < kWaitMs; waited += kStepMs) {
+                int status = 0;
+                const pid_t result = ::waitpid(pid, &status, WNOHANG);
+                if (result == pid || (result < 0 && errno != EINTR)) {
+                    // Exited, or ECHILD (already reaped): either way there is nothing left to wait
+                    // for.
+                    reaped = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(kStepMs));
+            }
+            if (!reaped) {
+                LOG_WARNING(Core, "suyu_gfx (pid {}) did not exit within 3 s; killing it", pid);
+                ::kill(pid, SIGKILL);
+                int status = 0;
+                // Reap the corpse so no zombie is left in the emulator's process table.
+                while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+                }
+                reaped = true;
+            }
+        }
+        pid = 0;
+        reaped = true;
+    }
+
+private:
+    std::mutex mutex;
+    int pid{};
+    bool reaped{true};
 #endif
 };
 
@@ -177,7 +296,158 @@ HANDLE OpenGfxStdInput() {
                        &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+#else // ^^^ Windows ^^^ vvv POSIX vvv
+
+/// @brief Starts the GPU process and returns its pid, or -1 (and fills `error`) on failure.
+///
+/// Everything the child needs is built before fork(); between fork() and execve() only
+/// async-signal-safe functions are called. See docs/d13-multiplatform-process.md §6.4.
+///
+/// `arguments` excludes argv[0]; it is prepended here from `executable`. `backing_fd` and
+/// `surface_fd` are inherited descriptors that must stay open across exec: the child clears their
+/// FD_CLOEXEC itself, so the parent's flags are never modified. `set_gfx_role` adds
+/// SUYU_GFX_CHILD=1 to the child's environment (Android: re-execute the app image in GPU role).
+int SpawnGfxProcess(const std::filesystem::path& executable,
+                    const std::vector<std::string>& arguments, bool set_gfx_role, int backing_fd,
+                    int surface_fd, const std::filesystem::path& stdout_archive,
+                    std::string& error) {
+    // stdin: the emulator is usually a GUI process with no usable stdin, and the frontend never
+    // reads it. /dev/null is the POSIX equivalent of the Windows NUL device.
+    const int stdin_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    // stdout/stderr: a crash that never reaches Log::Stop() still leaves its last markers behind.
+    // O_TRUNC gives every launch a fresh archive instead of appending to a previous crash.
+    const int stdout_fd =
+        ::open(stdout_archive.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    // Read errno before any other call can overwrite it (Common::FS::PathToUTF8String allocates).
+    const int stdout_error = stdout_fd < 0 ? errno : 0;
+    if (stdout_fd < 0) {
+        LOG_WARNING(Core,
+                    "Could not open the suyu_gfx stdout archive ('{}', error {}); the process' "
+                    "stdout/stderr stay unredirected",
+                    Common::FS::PathToUTF8String(stdout_archive), stdout_error);
+    }
+
+    // argv is built here so the child never allocates. The strings live in this frame until
+    // execve() has replaced the address space.
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 2);
+    argv.push_back(const_cast<char*>(executable.c_str()));
+    for (const auto& argument : arguments) {
+        argv.push_back(const_cast<char*>(argument.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    // envp: inherit the backend's environment (it carries LD_PRELOAD, the adrenotools variables,
+    // the data directory overrides, ...), replacing only the role switch of a previous launch.
+    std::string role_switch{"SUYU_GFX_CHILD=1"};
+    std::vector<char*> envp;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        if (set_gfx_role && std::strncmp(*entry, "SUYU_GFX_CHILD=", 15) == 0) {
+            continue;
+        }
+        envp.push_back(*entry);
+    }
+    if (set_gfx_role) {
+        envp.push_back(role_switch.data());
+    }
+    envp.push_back(nullptr);
+
+    const pid_t child = ::fork();
+    if (child < 0) {
+        error = std::strerror(errno);
+        if (stdin_fd >= 0) {
+            ::close(stdin_fd);
+        }
+        if (stdout_fd >= 0) {
+            ::close(stdout_fd);
+        }
+        return -1;
+    }
+
+    if (child == 0) {
+        // Child: async-signal-safe calls only, then execve(). Any failure exits with 127, which
+        // the parent observes as a failed handshake and turns into the in-process fallback.
+        if (stdin_fd >= 0) {
+            ::dup2(stdin_fd, STDIN_FILENO);
+            ::close(stdin_fd);
+        }
+        if (stdout_fd >= 0) {
+            ::dup2(stdout_fd, STDOUT_FILENO);
+            ::dup2(stdout_fd, STDERR_FILENO);
+            ::close(stdout_fd);
+        }
+        // The descriptors are passed by number on the command line, so they must survive exec.
+        // Clearing the flag here (instead of in the parent) keeps the parent's descriptor table
+        // untouched and leaves no window in which another thread could inherit the descriptor.
+        if (backing_fd >= 0) {
+            ::fcntl(backing_fd, F_SETFD, 0);
+        }
+        if (surface_fd >= 0) {
+            ::fcntl(surface_fd, F_SETFD, 0);
+        }
+#if defined(__linux__)
+        // Linux and Android: the GPU process must never outlive the emulator. macOS has no
+        // PDEATHSIG; there the child notices the closed channel instead (docs §6.3).
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
+        ::execve(executable.c_str(), argv.data(), envp.data());
+        ::_exit(127);
+    }
+
+    // Parent: the child owns its inherited copies now.
+    if (stdin_fd >= 0) {
+        ::close(stdin_fd);
+    }
+    if (stdout_fd >= 0) {
+        ::close(stdout_fd);
+    }
+    return static_cast<int>(child);
+}
+
+#endif // ^^^ POSIX ^^^
+
+/// @brief Absolute path of the GPU process image this platform launches.
+///
+/// Desktop: `suyu_gfx` (`.exe` on Windows) next to the emulator binary. Android: the app image the
+/// running process was started from, which is re-executed in the GPU role -- see
+/// docs/d13-multiplatform-process.md §3.3. Returns an empty path when the platform cannot name it
+/// (Android without the SUYU_NATIVE_LIB_DIR environment variable).
+[[nodiscard]] std::filesystem::path GfxProcessExecutablePath() {
+#if defined(__ANDROID__)
+    const char* const native_lib_dir = std::getenv("SUYU_NATIVE_LIB_DIR");
+    if (native_lib_dir == nullptr || *native_lib_dir == '\0') {
+        return {};
+    }
+    return std::filesystem::path{native_lib_dir} / "libsuyu.so";
+#elif defined(_WIN32)
+    return Common::FS::GetExeDirectory() / L"suyu_gfx.exe";
+#else
+    return Common::FS::GetExeDirectory() / "suyu_gfx";
+#endif
+}
+
+/// @brief Human-readable name of the GPU process image, for log messages.
+[[nodiscard]] const char* GfxProcessExecutableName() {
+#if defined(__ANDROID__)
+    return "libsuyu.so";
+#elif defined(_WIN32)
+    return "suyu_gfx.exe";
+#else
+    return "suyu_gfx";
+#endif
+}
+
+/// @brief This process' id as an unsigned 32-bit value.
+///
+/// Used for the per-launch channel name, which must stay inside [A-Za-z0-9_.-]. Windows'
+/// GetCurrentProcessId() is already a DWORD; POSIX pids are int and always positive.
+[[nodiscard]] u32 CurrentProcessId() {
+#ifdef _WIN32
+    return ::GetCurrentProcessId();
+#else
+    return static_cast<u32>(::getpid());
+#endif
+}
 
 } // Anonymous namespace
 
@@ -427,9 +697,26 @@ struct System::Impl {
     /// enables it, unset / empty / "0" leaves the single-process path untouched, and any other
     /// value is refused with a warning rather than silently enabling a half-finished path. P5 is
     /// expected to replace this with the real setting.
+    ///
+    /// Android apps have no shell environment, so there the same opt-in is also accepted from the
+    /// `debug.suyu.gfx_process` system property (adb shell setprop ... 1, then restart the app).
+    /// The environment wins when it is set, so an explicit SUYU_GFX_PROCESS=0 disables the path.
     [[nodiscard]] static bool GfxProcessModeRequested() {
-        const char* const value = std::getenv("SUYU_GFX_PROCESS");
-        if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+        const char* value = std::getenv("SUYU_GFX_PROCESS");
+#if defined(__ANDROID__)
+        char property[PROP_VALUE_MAX]{};
+#endif
+        if (value == nullptr || *value == '\0') {
+#if defined(__ANDROID__)
+            if (__system_property_get("debug.suyu.gfx_process", property) <= 0) {
+                return false;
+            }
+            value = property;
+#else
+            return false;
+#endif
+        }
+        if (std::strcmp(value, "0") == 0) {
             return false;
         }
         if (std::strcmp(value, "1") != 0) {
@@ -448,7 +735,7 @@ struct System::Impl {
         // Always derived from this call, never carried over from a previous load.
         using_remote_gpu = false;
         if (GfxProcessModeRequested()) {
-            if (auto remote = TryCreateRemoteGpu(system)) {
+            if (auto remote = TryCreateRemoteGpu(system, emu_window)) {
                 using_remote_gpu = true;
                 return remote;
             }
@@ -458,51 +745,59 @@ struct System::Impl {
         return VideoCore::CreateGPU(emu_window, gpu_platform, *device_memory);
     }
 
-    /// Spawns `suyu_gfx.exe` and attaches the proxy to it. Returns nullptr on any failure, which
+    /// Spawns the GPU process and attaches the proxy to it. Returns nullptr on any failure, which
     /// the caller turns into the in-process fallback; the child, if it was started at all, is
-    /// reaped before returning.
-    std::unique_ptr<VideoCore::GpuBackend> TryCreateRemoteGpu(System& system) {
-#ifdef _WIN32
+    /// reaped before returning. `emu_window` supplies the presentation layout on Android.
+    std::unique_ptr<VideoCore::GpuBackend> TryCreateRemoteGpu(
+        System& system, [[maybe_unused]] Frontend::EmuWindow& emu_window) {
         // The frontend maps the very same guest physical memory, so the arena must be shareable.
         const Common::BackingDescriptor backing = device_memory->buffer.ExportBacking();
         if (backing.native_handle == nullptr || backing.size == 0) {
-            LOG_ERROR(Core, "The guest memory arena has no shareable backing store; suyu_gfx "
-                            "cannot map it");
+            LOG_ERROR(Core, "The guest memory arena has no shareable backing store; {} cannot map "
+                            "it",
+                      GfxProcessExecutableName());
             return nullptr;
         }
 
-        // The frontend is expected next to the emulator binary, like any other runtime component.
-        const std::filesystem::path exe_path = Common::FS::GetExeDirectory() / L"suyu_gfx.exe";
+        // The image is expected next to the emulator binary on desktop, and is the app image
+        // itself on Android. See docs/d13-multiplatform-process.md §3.3.
+        const std::filesystem::path exe_path = GfxProcessExecutablePath();
+        if (exe_path.empty()) {
+            LOG_ERROR(Core, "Cannot locate {}: the platform did not report its directory",
+                      GfxProcessExecutableName());
+            return nullptr;
+        }
         if (!Common::FS::IsFile(exe_path)) {
-            LOG_ERROR(Core, "suyu_gfx.exe was not found next to the emulator ('{}')",
+            LOG_ERROR(Core, "{} was not found ('{}')", GfxProcessExecutableName(),
                       Common::FS::PathToUTF8String(exe_path));
             return nullptr;
         }
 
-        // Log layout for the split run. The frontend gets its own file in the same directory as
+        // Log layout for the split run. The GPU process gets its own file in the same directory as
         // this process' log; it must not be suyu_log.txt because Common::Log's FileBackend renames
         // an existing log to *.old.txt and then truncates the file, so a second writer would
         // rotate or destroy the backend's log while this process still has it open.
         //
-        // The absolute path is passed on the command line: the frontend resolves its own data
-        // directory (portable "user" next to the binary, otherwise %APPDATA%/suyu) and would pick
-        // a different place than this process when a custom user directory is configured.
+        // The absolute path is passed on the command line: the GPU process resolves its own data
+        // directory (portable "user" next to the binary, otherwise the platform's app data) and
+        // would pick a different place than this process when a custom user directory is set.
         const std::filesystem::path log_dir =
             Common::FS::GetSuyuPath(Common::FS::SuyuPath::LogDir);
-        const std::filesystem::path gfx_log_file = log_dir / L"suyu_gfx_log.txt";
-        const std::filesystem::path gfx_stdout_file = log_dir / L"suyu_gfx_stdout.log";
+        const std::filesystem::path gfx_log_file = log_dir / "suyu_gfx_log.txt";
+        const std::filesystem::path gfx_stdout_file = log_dir / "suyu_gfx_stdout.log";
         void(Common::FS::CreateDirs(log_dir));
-        LOG_INFO(Core, "suyu_gfx log: '{}' (stdout/stderr archive: '{}')",
+        LOG_INFO(Core, "{} log: '{}' (stdout/stderr archive: '{}')", GfxProcessExecutableName(),
                  Common::FS::PathToUTF8String(gfx_log_file),
                  Common::FS::PathToUTF8String(gfx_stdout_file));
 
-        // Unique per launch: a relaunch must not collide with the pipe instance of a frontend that
-        // has not finished exiting yet. Channel names allow [A-Za-z0-9_.-] only.
+        // Unique per launch: a relaunch must not collide with the channel/socket of a frontend
+        // that has not finished exiting yet. Channel names allow [A-Za-z0-9_.-] only.
         static std::atomic<u32> launch_index{};
         const std::string channel_name =
-            fmt::format("suyu_gfx_{}_{}", ::GetCurrentProcessId(),
+            fmt::format("suyu_gfx_{}_{}", CurrentProcessId(),
                         launch_index.fetch_add(1, std::memory_order_relaxed));
 
+#ifdef _WIN32
         // The frontend receives the section handle by value on its command line, so the handle has
         // to be inheritable across CreateProcess() and only across it: leaving a host-owned handle
         // inheritable would leak it into every child the UI spawns later.
@@ -534,8 +829,9 @@ struct System::Impl {
         const DWORD stdout_archive_error =
             std_output == INVALID_HANDLE_VALUE ? GetLastError() : 0;
         if (std_output == INVALID_HANDLE_VALUE) {
-            LOG_WARNING(Core, "Could not open the suyu_gfx stdout archive ('{}', error {}); the "
+            LOG_WARNING(Core, "Could not open the {} stdout archive ('{}', error {}); the "
                               "frontend's stdout/stderr stay unredirected",
+                        GfxProcessExecutableName(),
                         Common::FS::PathToUTF8String(gfx_stdout_file), stdout_archive_error);
         }
 
@@ -553,9 +849,9 @@ struct System::Impl {
                 if (std_input == nullptr || std_input == INVALID_HANDLE_VALUE) {
                     std_input = std_output;
                 }
-                LOG_WARNING(Core, "Could not open NUL for the suyu_gfx stdin (error {}); using the "
+                LOG_WARNING(Core, "Could not open NUL for the {} stdin (error {}); using the "
                                   "inherited standard handle instead",
-                            std_input_error);
+                            GfxProcessExecutableName(), std_input_error);
             }
             startup_info.dwFlags |= STARTF_USESTDHANDLES;
             startup_info.hStdInput = std_input;
@@ -566,8 +862,8 @@ struct System::Impl {
         PROCESS_INFORMATION process_info{};
         // CreateProcessW() may write into the command line buffer, so it cannot be a temporary.
         std::wstring mutable_command_line = command_line;
-        // P4's frontend is headless, so its console must not pop up; P6 adds a real window and can
-        // drop CREATE_NO_WINDOW.
+        // The default frontend is headless, so its console must not pop up; P6's window is created
+        // by the child itself, which CREATE_NO_WINDOW does not prevent.
         const BOOL created =
             CreateProcessW(exe_path.c_str(), mutable_command_line.data(), nullptr, nullptr,
                            /*bInheritHandles=*/TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
@@ -583,30 +879,83 @@ struct System::Impl {
             CloseHandle(std_output);
         }
         if (created == FALSE) {
-            LOG_ERROR(Core, "Failed to start suyu_gfx.exe (error {})", create_error);
+            LOG_ERROR(Core, "Failed to start {} (error {})", GfxProcessExecutableName(),
+                      create_error);
             return nullptr;
         }
         CloseHandle(process_info.hThread);
         gfx_child.Attach(process_info.hProcess);
-        LOG_INFO(Core, "Started suyu_gfx.exe (pid {}) on channel '{}'", process_info.dwProcessId,
-                 channel_name);
+        LOG_INFO(Core, "Started {} (pid {}) on channel '{}'", GfxProcessExecutableName(),
+                 process_info.dwProcessId, channel_name);
+#else
+        const int backing_fd =
+            static_cast<int>(reinterpret_cast<std::intptr_t>(backing.native_handle));
+        if (backing_fd <= 0) {
+            LOG_ERROR(Core, "The guest memory backing has no usable descriptor (fd {})", backing_fd);
+            return nullptr;
+        }
 
+        // Launch contract shared with the frontend; the numbers are decimal. execve() takes the
+        // argv array as-is, so paths with spaces need no quoting here.
+        std::vector<std::string> arguments{
+            "--gfx-channel",      channel_name,
+            "--gfx-backing",      std::to_string(backing_fd),
+            "--gfx-backing-size", std::to_string(static_cast<u64>(backing.size)),
+            "--gfx-virtual-size", std::to_string(static_cast<u64>(kGuestVirtualReserveSize)),
+            "--gfx-log-file",     Common::FS::PathToUTF8String(gfx_log_file),
+        };
+
+        int surface_fd = -1;
+#if defined(__ANDROID__)
+        // Android re-executes the app image and switches role through the environment; the
+        // desktop POSIX executable has its own main() and needs no switch.
+        constexpr bool kAndroidRoleSwitch = true;
+
+        // Presentation: the UI process reads AHardwareBuffer handles from a socket this process
+        // already owns, so the GPU process only has to inherit it and render at the same layout.
+        if (suyu_android_gfx_surface_fd != nullptr) {
+            surface_fd = suyu_android_gfx_surface_fd();
+        }
+        if (surface_fd < 0) {
+            LOG_WARNING(Core,
+                        "No Android hardware-buffer socket is available; the GPU process will be "
+                        "headless and nothing will be presented");
+        } else {
+            const u32 layout_width = emu_window.GetFramebufferLayout().width;
+            const u32 layout_height = emu_window.GetFramebufferLayout().height;
+            arguments.insert(arguments.end(),
+                             {"--gfx-surface-fd", std::to_string(surface_fd),
+                              "--gfx-surface-width",
+                              std::to_string(layout_width == 0 ? 1280 : layout_width),
+                              "--gfx-surface-height",
+                              std::to_string(layout_height == 0 ? 720 : layout_height)});
+        }
+#else
+        constexpr bool kAndroidRoleSwitch = false;
+#endif
+        std::string spawn_error;
+        const int child = SpawnGfxProcess(exe_path, arguments, kAndroidRoleSwitch, backing_fd,
+                                         surface_fd, gfx_stdout_file, spawn_error);
+        if (child < 0) {
+            LOG_ERROR(Core, "Failed to start {}: {}", GfxProcessExecutableName(), spawn_error);
+            return nullptr;
+        }
+        gfx_child.Attach(child);
+        LOG_INFO(Core, "Started {} (pid {}) on channel '{}'", GfxProcessExecutableName(), child,
+                 channel_name);
+#endif
+
+        // Handshake. The proxy retries for ~10 s, which also covers a child that failed in exec
+        // (it exits with 127 and never answers).
         auto remote =
             VideoCore::CreateRemoteGPU(channel_name, system.GetApplicationProcessBuildID());
         if (!remote) {
-            LOG_ERROR(Core, "suyu_gfx started but did not answer on channel '{}'; stopping it",
-                      channel_name);
+            LOG_ERROR(Core, "{} started but did not answer on channel '{}'; stopping it",
+                      GfxProcessExecutableName(), channel_name);
             gfx_child.Shutdown();
             return nullptr;
         }
         return remote;
-#else
-        (void)system;
-        LOG_WARNING(Core,
-                    "SUYU_GFX_PROCESS is set, but the split GPU path is only implemented on "
-                    "Windows");
-        return nullptr;
-#endif
     }
 
     SystemResultStatus SetupForApplicationProcess(System& system, Frontend::EmuWindow& emu_window) {
@@ -958,6 +1307,19 @@ bool System::IsPaused() const {
 
 void System::ShutdownMainProcess() {
     impl->ShutdownMainProcess();
+}
+
+bool System::IsSplitGpuProcessRequested() {
+    return Impl::GfxProcessModeRequested();
+}
+
+bool System::IsGfxProcessAvailable() {
+    const std::filesystem::path exe_path = GfxProcessExecutablePath();
+    return !exe_path.empty() && Common::FS::IsFile(exe_path);
+}
+
+bool System::IsGfxChildProcessAlive() {
+    return impl->gfx_child.IsAlive();
 }
 
 bool System::IsShuttingDown() const {

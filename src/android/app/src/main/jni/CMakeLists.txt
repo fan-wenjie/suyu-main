@@ -139,6 +139,10 @@ target_include_directories(libsuyu PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../proto"
 )
 target_link_libraries(libsuyu PRIVATE audio_core common core input_common frontend_common video_core Vulkan::Headers oboe)
+# D13: the GPU process role (SuyuGfx::Run) lives in this image; main.cpp re-executes itself with
+# SUYU_GFX_CHILD=1 instead of shipping a second GPU-stack binary. See
+# docs/d13-multiplatform-process.md §3.3.
+target_link_libraries(libsuyu PRIVATE suyu_gfx_core)
 target_link_libraries(libsuyu PRIVATE android camera2ndk EGL glad jnigraphics log mediandk)
 target_link_libraries(libsuyu PRIVATE protobuf::libprotobuf-lite)
 target_link_libraries(libsuyu PRIVATE ${FFmpeg_LIBRARIES} OpenSSL::SSL cpp-jwt::cpp-jwt)

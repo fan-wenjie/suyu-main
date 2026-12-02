@@ -8,6 +8,10 @@
 // main thread while the process waits for the backend. Vulkan's Win32 WSI needs nothing else: the
 // swapchain is created from this HWND and presentation happens on the GPU thread.
 //
+// D13 adds the Android variant: there is no HWND and no cross-process ANativeWindow, so the GPU
+// process owns an AImageReader and hands every presented AHardwareBuffer to the UI process over
+// the socket it inherited from the backend. See docs/d13-multiplatform-process.md §3.3.
+//
 // Why Win32 and not SDL
 // ---------------------
 // The task text says the project already has SDL2; the build in this tree actually uses SDL3
@@ -16,10 +20,10 @@
 // owns no input, while Vulkan only needs an HWND. Win32 therefore keeps the GPU process free of a
 // new library and leaves the SDL event loop where it belongs, in the backend.
 //
-// `--window` is not yet passed by Core::System::TryCreateRemoteGpu() (that spawn site is in
-// src/core and outside this task's write scope). The environment variable SUYU_GFX_WINDOW=1 is
-// honoured as a temporary bridge so the integrated two-process run can use the window today; the
-// command-line flag remains the forward-compatible contract for the spawn site to adopt.
+// `--window` is not passed by Core::System::TryCreateRemoteGpu() on Windows (the two-process
+// acceptance drives it through SUYU_GFX_WINDOW=1); the command-line flag remains the
+// forward-compatible contract for the spawn site to adopt. Android does not use `--window`: the
+// launcher passes --gfx-surface-fd instead.
 
 #pragma once
 
@@ -32,6 +36,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "common/common_types.h"
 #include "core/frontend/emu_window.h"
@@ -45,6 +50,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#include <android/native_window.h>
+#include <media/NdkImageReader.h>
+#include <poll.h>
+#include <unistd.h>
+#include "common/dynamic_library.h"
 #endif
 
 namespace SuyuGfx {
@@ -262,15 +274,204 @@ private:
     std::ofstream bench_file_;
 };
 
-#endif // _WIN32
+#elif defined(__ANDROID__)
 
-#ifndef _WIN32
+/**
+ * Graphics context for the Android GPU process.
+ *
+ * Android arm64 builds obtain their Vulkan entry points from the frontend-provided driver handle
+ * instead of dlopen()ing the loader themselves (video_core/vulkan_common/vulkan_library.cpp), so
+ * this context must hand the renderer a real library. D13 uses the system loader; forwarding the
+ * adrenotools custom driver to the GPU process is listed as a follow-up in the D13 doc.
+ */
+class GraphicsContext_AndroidGfx final : public Core::Frontend::GraphicsContext {
+public:
+    explicit GraphicsContext_AndroidGfx(std::shared_ptr<Common::DynamicLibrary> driver_library)
+        : driver_library_{std::move(driver_library)} {}
+
+    ~GraphicsContext_AndroidGfx() override = default;
+
+    std::shared_ptr<Common::DynamicLibrary> GetDriverLibrary() override {
+        return driver_library_;
+    }
+
+private:
+    std::shared_ptr<Common::DynamicLibrary> driver_library_;
+};
+
+/**
+ * Presentation window of the Android GPU process.
+ *
+ * The UI process owns the SurfaceView and never gives it away: there is no public NDK API to pass
+ * an ANativeWindow to another process. What *is* transferable is the produced AHardwareBuffer, and
+ * the app already uses exactly that (Backend.kt reads handles from a dedicated socketpair). D13
+ * therefore keeps the whole producer side in the GPU process: an AImageReader owns the
+ * ANativeWindow the renderer draws into, and every presented buffer is written to the inherited
+ * hardwareBufferFd with AHardwareBuffer_sendHandleToUnixSocket().
+ *
+ * The reader is drained from PumpMessages() (the main thread's 15 ms wait loop) instead of through
+ * an AImageReader_ImageListener: the listener dispatch expects the creating thread to own a Java
+ * ALooper, which a re-executed native process does not have. PumpMessages() uses the async acquire,
+ * waits for the returned acquire fence with poll() (bounded), and then forwards the buffer. Polling
+ * also matches how the wait loop already paces the process.
+ */
+class GfxWindow final : public Core::Frontend::EmuWindow {
+public:
+    /// `surface_fd` is the inherited hardware-buffer socket, `width`/`height` the layout the
+    /// backend is using. Returns nullptr and fills `error` when the reader or the Vulkan loader
+    /// cannot be created, which makes main() exit before the backend can attach to this process.
+    [[nodiscard]] static std::unique_ptr<GfxWindow> Create(int surface_fd, u32 width, u32 height,
+                                                           std::string& error) {
+        if (surface_fd < 0) {
+            error = "no hardware-buffer socket was inherited";
+            return nullptr;
+        }
+        if (width == 0 || height == 0) {
+            width = LayoutWidth;
+            height = LayoutHeight;
+        }
+
+        auto window = std::unique_ptr<GfxWindow>(new GfxWindow());
+        window->surface_fd_ = surface_fd;
+
+        // The renderer needs the library handle: on Android arm64 video_core takes its Vulkan
+        // entry points from GraphicsContext::GetDriverLibrary() and does not open the loader.
+        auto driver_library = std::make_shared<Common::DynamicLibrary>();
+        if (!driver_library->Open("libvulkan.so")) {
+            error = "could not open libvulkan.so";
+            return nullptr;
+        }
+        window->driver_library_ = std::move(driver_library);
+
+        // Same configuration the in-process Android backend uses for its BackendWindow: Vulkan WSI
+        // presents into the reader's ANativeWindow, and the UI wraps the resulting buffer in a
+        // Bitmap. A single image keeps the GPU process from owning a queue of frames.
+        constexpr u64 Usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                              AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+        if (AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
+                                      AIMAGE_FORMAT_RGBA_8888, Usage, 1,
+                                      &window->reader_) != AMEDIA_OK ||
+            window->reader_ == nullptr) {
+            error = "AImageReader_newWithUsage failed";
+            window->reader_ = nullptr;
+            return nullptr;
+        }
+
+        ANativeWindow* native_window = nullptr;
+        if (AImageReader_getWindow(window->reader_, &native_window) != AMEDIA_OK ||
+            native_window == nullptr) {
+            error = "AImageReader_getWindow failed";
+            return nullptr;
+        }
+
+        window->window_info.type = Core::Frontend::WindowSystemType::Android;
+        window->window_info.display_connection = nullptr;
+        window->window_info.render_surface = native_window;
+        window->window_info.render_surface_scale = 1.0f;
+        window->UpdateCurrentFramebufferLayout(width, height);
+        window->NotifyClientAreaSizeChanged({width, height});
+        return window;
+    }
+
+    ~GfxWindow() override {
+        if (reader_ != nullptr) {
+            AImageReader_delete(reader_);
+            reader_ = nullptr;
+        }
+        if (surface_fd_ >= 0) {
+            // This process' copy of the inherited socket; the backend's descriptor is unaffected.
+            ::close(surface_fd_);
+            surface_fd_ = -1;
+        }
+    }
+
+    GfxWindow(const GfxWindow&) = delete;
+    GfxWindow& operator=(const GfxWindow&) = delete;
+
+    std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+        return std::make_unique<GraphicsContext_AndroidGfx>(driver_library_);
+    }
+
+    bool IsShown() const override {
+        // The UI process owns visibility; this process keeps presenting until method 0.
+        return true;
+    }
+
+    void OnFrameDisplayed() override {}
+
+    /// Drains every buffer the renderer has queued. Always returns true: closing the window is the
+    /// UI's decision and reaches this process as a shutdown frame, not as a window event.
+    bool PumpMessages() {
+        if (reader_ == nullptr) {
+            return true;
+        }
+
+        for (;;) {
+            AImage* image = nullptr;
+            int acquire_fence_fd = -1;
+            // Async: this runs on the main wait loop and must not block forever on the producer.
+            // The returned fence signals when the producer's GPU work is done; wait for it
+            // (bounded) before forwarding the buffer, or the UI could sample a half-written frame.
+            if (AImageReader_acquireNextImageAsync(reader_, &image, &acquire_fence_fd) !=
+                    AMEDIA_OK ||
+                image == nullptr) {
+                if (acquire_fence_fd >= 0) {
+                    ::close(acquire_fence_fd);
+                }
+                return true;
+            }
+
+            if (acquire_fence_fd >= 0) {
+                pollfd fence{};
+                fence.fd = acquire_fence_fd;
+                fence.events = POLLIN;
+                // A wedged producer must not stall the wait loop forever: a timed-out frame is
+                // still forwarded, the UI shows a stale image at worst.
+                (void)::poll(&fence, 1, kAcquireFenceTimeoutMs);
+                ::close(acquire_fence_fd);
+            }
+
+            AHardwareBuffer* buffer = nullptr;
+            if (AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK && buffer != nullptr) {
+                if (AHardwareBuffer_sendHandleToUnixSocket(buffer, surface_fd_) == 0) {
+                    ++frames_sent_;
+                }
+            }
+            AImage_delete(image);
+        }
+    }
+
+    [[nodiscard]] bool WasClosed() const {
+        return false;
+    }
+
+    [[nodiscard]] void* NativeHandle() const {
+        return nullptr;
+    }
+
+private:
+    GfxWindow() = default;
+
+    static constexpr u32 LayoutWidth = 1280;
+    static constexpr u32 LayoutHeight = 720;
+    /// Upper bound on how long PumpMessages() waits for the producer's acquire fence. The main
+    /// wait loop wakes every 15 ms, so this only matters when a frame is genuinely late.
+    static constexpr int kAcquireFenceTimeoutMs = 50;
+
+    AImageReader* reader_{};
+    int surface_fd_{-1};
+    std::shared_ptr<Common::DynamicLibrary> driver_library_;
+    std::atomic<u64> frames_sent_{0};
+};
+
+#else
 /// Compile-only placeholder for the platforms where the split GPU process has no window support.
-/// Create() always fails, and main.cpp reports that `--window` is Windows-only before calling it.
+/// Create() always fails, and main.cpp reports that a presentation window is not implemented on
+/// this platform before calling it.
 class GfxWindow final : public Core::Frontend::EmuWindow {
 public:
     static std::unique_ptr<GfxWindow> Create(std::string& error) {
-        error = "presentation windows are implemented for Win32 only";
+        error = "presentation windows are implemented for Win32 and Android only";
         return nullptr;
     }
 
@@ -301,6 +502,6 @@ public:
 private:
     GfxWindow() = default;
 };
-#endif // !_WIN32
+#endif // _WIN32 / __ANDROID__ / other POSIX
 
 } // namespace SuyuGfx

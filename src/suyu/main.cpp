@@ -252,11 +252,11 @@ static void InstallTerminateLogger() {
 
 namespace {
 
-/// True when the user asked for the split GPU path. Mirrors Core::System's check: only the exact
-/// value "1" enables it, so a typo cannot silently change the launch mode.
+/// True when the user asked for the split GPU path. Delegates to Core::System so the Qt frontend
+/// and the core can never disagree about the switch (on Android the same decision also accepts a
+/// system property; see docs/d13-multiplatform-process.md §9).
 bool SplitGpuModeRequested() {
-    const char* const value = std::getenv("SUYU_GFX_PROCESS");
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return Core::System::IsSplitGpuProcessRequested();
 }
 
 /// True only when this process' GPU really is the remote proxy. The environment variable alone is
@@ -266,44 +266,25 @@ bool IsRemoteGpu(Core::System* system) {
     return system != nullptr && VideoCore::RemoteGpuBackend::From(system->GPU()) != nullptr;
 }
 
-/// True when the frontend executable the split path needs is next to this one. Checked before
-/// skipping the Qt render target: with the executable missing, the launch is guaranteed to fall
-/// back in-process, and that fallback must still have a normal (non-headless) window.
+/// True when the GPU process image the split path needs is available. Checked before skipping the
+/// Qt render target: with the executable missing, the launch is guaranteed to fall back in-process,
+/// and that fallback must still have a normal (non-headless) window.
 bool GfxProcessAvailable() {
-#ifdef _WIN32
-    return Common::FS::IsFile(Common::FS::GetExeDirectory() / L"suyu_gfx.exe");
-#else
-    return false;
-#endif
+    return Core::System::IsGfxProcessAvailable();
 }
 
-#ifdef _WIN32
-/// True while a suyu_gfx.exe child of this process is alive. The parent check matters: another
-/// suyu instance may be running on the same machine.
-bool HasGfxChildProcess() {
-    const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        // Cannot tell. Reporting "alive" prevents a spurious shutdown on an API failure.
+/// True while the GPU process launched by this system is alive.
+///
+/// This used to be a Toolhelp32 snapshot scan for a child named suyu_gfx.exe, which was Windows
+/// only and could match another suyu instance's child. D13 tracks the child the core actually
+/// started (process handle on Windows, pid elsewhere), so the check is platform-neutral.
+bool HasGfxChildProcess(Core::System* system) {
+    if (system == nullptr) {
+        // Cannot tell. Reporting "alive" prevents a spurious shutdown on a missing system.
         return true;
     }
-
-    PROCESSENTRY32W entry{};
-    entry.dwSize = sizeof(entry);
-    const DWORD self = ::GetCurrentProcessId();
-    bool found = false;
-    if (::Process32FirstW(snapshot, &entry) != FALSE) {
-        do {
-            if (entry.th32ParentProcessID == self &&
-                std::wstring_view{entry.szExeFile} == L"suyu_gfx.exe") {
-                found = true;
-                break;
-            }
-        } while (::Process32NextW(snapshot, &entry) != FALSE);
-    }
-    ::CloseHandle(snapshot);
-    return found;
+    return system->IsGfxChildProcessAlive();
 }
-#endif
 
 } // Anonymous namespace
 
@@ -2197,8 +2178,8 @@ bool GMainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPa
     const bool split_gpu_requested = split_gpu_env && GfxProcessAvailable();
     if (split_gpu_env && !split_gpu_requested) {
         LOG_WARNING(Frontend,
-                    "SUYU_GFX_PROCESS=1 but suyu_gfx.exe was not found next to suyu.exe; using "
-                    "the in-process GPU with the normal Qt render target");
+                    "SUYU_GFX_PROCESS=1 but the GPU process image was not found; using the "
+                    "in-process GPU with the normal Qt render target");
     }
     if (split_gpu_requested) {
         // P6: the renderer, its swapchain and the presentation window live in suyu_gfx. Creating a
@@ -3012,7 +2993,6 @@ void GMainWindow::ShutdownGame() {
 }
 
 void GMainWindow::StartGfxProcessWatchdog() {
-#ifdef _WIN32
     gfx_watchdog.stop();
     QObject::disconnect(&gfx_watchdog, nullptr, this, nullptr);
 
@@ -3030,27 +3010,23 @@ void GMainWindow::StartGfxProcessWatchdog() {
             gfx_watchdog.stop();
             return;
         }
-        if (HasGfxChildProcess()) {
+        if (HasGfxChildProcess(system.get())) {
             return;
         }
 
         // The frontend owns the renderer, the window and the GPU thread. Without it the guest can
         // keep running but nothing will ever be presented or submitted, so stopping here is the
-        // only clean outcome. This is also how a user closing the suyu_gfx window (the frontend
-        // sends method 0 and exits) brings the backend down with it.
+        // only clean outcome. This is also how a user closing the suyu_gfx window (Win32) brings
+        // the backend down with it.
         gfx_watchdog.stop();
-        LOG_CRITICAL(Frontend,
-                     "suyu_gfx.exe exited while a game was running; stopping emulation");
+        LOG_CRITICAL(Frontend, "suyu_gfx exited while a game was running; stopping emulation");
         if (OnShutdownBegin()) {
             OnShutdownBeginDialog();
         }
     });
     gfx_watchdog.setInterval(500);
     gfx_watchdog.start();
-    LOG_INFO(Frontend, "Split GPU mode: watching the suyu_gfx.exe child every 500 ms");
-#else
-    LOG_WARNING(Frontend, "Split GPU watchdog is only implemented on Windows");
-#endif
+    LOG_INFO(Frontend, "Split GPU mode: watching the GPU process every 500 ms");
 }
 
 void GMainWindow::StoreRecentFile(const QString& filename) {

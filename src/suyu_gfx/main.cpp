@@ -3,10 +3,11 @@
 //
 // suyu_gfx -- GPU process.
 //
-// The emulator backend spawns this executable with an inherited guest-memory handle and the name
+// The emulator backend spawns this process with an inherited guest-memory handle and the name
 // of the GfxIpc channel that carries the control protocol. This process maps the guest backing,
 // brings up the GPU stack with a headless window by default (RendererNull/Vulkan as configured), or
-// with a real Win32 presentation window when `--window` is given (P6), and serves:
+// with a real presentation window: a Win32 window when `--window` is given (P6), or an
+// AImageReader-backed Android window when `--gfx-surface-fd` is given (D13). It then serves:
 //
 //   0  Shutdown                 -- stop, release the GPU and the channel, exit 0
 //   1001  Composite                -- decode layers/fences, call GpuBackend::RequestComposite()
@@ -99,6 +100,7 @@
 #include "gfx_ipc/serialize.h"
 #include "nvdrv_server.h"
 #include "protocol.h"
+#include "suyu_gfx/entry.h"
 #include "video_core/gpu_backend.h"
 #include "video_core/gpu_backend_remote.h"
 #include "video_core/gpu_platform.h"
@@ -621,14 +623,21 @@ struct Options {
     bool has_log_file{};
     bool window{};
     bool show_help{};
+    /// Android only: inherited hardware-buffer socket and the layout the backend is using. -1
+    /// means "not provided", which is the case on every other platform.
+    int surface_fd{-1};
+    u32 surface_width{1280};
+    u32 surface_height{720};
 };
 
 void PrintUsage(std::FILE* stream) {
     std::fprintf(
         stream,
-        "usage: suyu_gfx.exe --gfx-channel <name> --gfx-backing <handle-as-decimal>\n"
-        "                    --gfx-backing-size <bytes> --gfx-virtual-size <bytes>\n"
-        "                    [--gfx-log-file <path>] [--window]\n"
+        "usage: suyu_gfx --gfx-channel <name> --gfx-backing <handle-as-decimal>\n"
+        "                --gfx-backing-size <bytes> --gfx-virtual-size <bytes>\n"
+        "                [--gfx-log-file <path>] [--window]\n"
+        "                [--gfx-surface-fd <fd> --gfx-surface-width <px>\n"
+        "                 --gfx-surface-height <px>]            (Android)\n"
         "\n"
         "  --gfx-channel <name>        GfxIpc channel name, [A-Za-z0-9_.-]{1,64}\n"
         "  --gfx-backing <decimal>     inherited Windows HANDLE / POSIX fd;\n"
@@ -641,11 +650,19 @@ void PrintUsage(std::FILE* stream) {
         "  --gfx-log-file <path>       absolute log file for this process. The backend passes\n"
         "                              <user>/log/suyu_gfx_log.txt so this process never shares\n"
         "                              or rotates the emulator's suyu_log.txt.\n"
-        "  --window                    create a real Win32 presentation window (P6); without it\n"
-        "                              the process stays headless exactly like P4\n"
+        "  --window                    create a real presentation window; without it the process\n"
+        "                              stays headless. Win32 only.\n"
+        "  --gfx-surface-fd <fd>       Android: inherited hardware-buffer socket. Enables the\n"
+        "                              AImageReader presentation window; the backend passes its\n"
+        "                              own hardwareBufferFd here.\n"
+        "  --gfx-surface-width <px>    Android: presentation width  (default 1280)\n"
+        "  --gfx-surface-height <px>   Android: presentation height (default 720)\n"
         "  --help                      show this message\n"
         "\n"
         "Environment:\n"
+        "  SUYU_GFX_CHILD=1\n"
+        "      Android only: set by the launcher on the re-executed app image so libsuyu's main()\n"
+        "      dispatches to the GPU process instead of the emulator backend.\n"
         "  SUYU_LOG_FILE=name, SUYU_LOG_DIR=directory\n"
         "      File backend destination exported by this process. --gfx-log-file sets both;\n"
         "      without it the process uses <its own log dir>/suyu_gfx_log.txt. An inherited value\n"
@@ -655,8 +672,7 @@ void PrintUsage(std::FILE* stream) {
         "  SUYU_GFX_CHANNEL_ROLE=auto|server|client\n"
         "      Override the auto channel-role detection (see main.cpp).\n"
         "  SUYU_GFX_WINDOW=1\n"
-        "      Same as --window. Temporary bridge until the backend's CreateProcess command line\n"
-        "      (src/core) passes --window; the flag is the forward-compatible contract.\n"
+        "      Same as --window (Win32).\n"
         "  SUYU_BENCH_FRAME_LOG=<directory>\n"
         "      Benchmark only: append one 'present_ms' row per presented frame to\n"
         "      <directory>/frames_gfx.txt. Unset in normal runs.\n"
@@ -711,7 +727,8 @@ bool ParseOptions(int argc, char** argv, Options& options, std::string& error) {
 
         if (argument != "--gfx-channel" && argument != "--gfx-backing" &&
             argument != "--gfx-backing-size" && argument != "--gfx-virtual-size" &&
-            argument != "--gfx-log-file") {
+            argument != "--gfx-log-file" && argument != "--gfx-surface-fd" &&
+            argument != "--gfx-surface-width" && argument != "--gfx-surface-height") {
             error = "unknown option: " + std::string{argument};
             return false;
         }
@@ -754,9 +771,27 @@ bool ParseOptions(int argc, char** argv, Options& options, std::string& error) {
         } else if (argument == "--gfx-backing-size") {
             options.backing_size = parsed;
             options.has_backing_size = true;
-        } else {
+        } else if (argument == "--gfx-virtual-size") {
             options.virtual_size = parsed;
             options.has_virtual_size = true;
+        } else if (argument == "--gfx-surface-fd") {
+            if (parsed > static_cast<u64>(std::numeric_limits<int>::max())) {
+                error = "--gfx-surface-fd does not fit an int";
+                return false;
+            }
+            options.surface_fd = static_cast<int>(parsed);
+        } else if (argument == "--gfx-surface-width") {
+            if (parsed == 0 || parsed > std::numeric_limits<u32>::max()) {
+                error = "--gfx-surface-width is out of range";
+                return false;
+            }
+            options.surface_width = static_cast<u32>(parsed);
+        } else {
+            if (parsed == 0 || parsed > std::numeric_limits<u32>::max()) {
+                error = "--gfx-surface-height is out of range";
+                return false;
+            }
+            options.surface_height = static_cast<u32>(parsed);
         }
     }
 
@@ -1244,11 +1279,18 @@ bool RendererSupportsWindow(Settings::RendererBackend backend) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+namespace SuyuGfx {
+
+int Run(int argc, char** argv) {
 #ifdef _WIN32
     // D6: before anything else. The frontend once died with an empty log and an empty redirected
     // stdout, so the handlers have to exist before logging, settings and Vulkan are initialised.
     InstallCrashForensics();
+#else
+    // The backend owns the other end of the channel and of the stdout archive. A peer that dies
+    // between two writes must not kill this process with SIGPIPE: the channel already sends with
+    // MSG_NOSIGNAL, and the archive is a regular file, but a debugger-attached pipe is not.
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
 
     Options options{};
@@ -1286,12 +1328,20 @@ int main(int argc, char** argv) {
 
     // 0. Optional real presentation window. Created before the transport so a window failure exits
     // before the backend can attach to this process (which would otherwise look like a live
-    // frontend that never answers). `--window` is the contract; SUYU_GFX_WINDOW=1 is the temporary
-    // bridge for the backend spawn site (src/core), which does not pass the flag yet.
+    // frontend that never answers). `--window` is the Win32 contract; SUYU_GFX_WINDOW=1 is the
+    // temporary bridge for the backend spawn site, which does not pass the flag yet. Android
+    // presents through an AImageReader and is driven by --gfx-surface-fd instead (D13).
     const bool window_requested = options.window || SuyuGfx::WindowRequestedByEnvironment();
     std::unique_ptr<SuyuGfx::GfxWindow> window;
-    if (window_requested) {
+#if !defined(__ANDROID__)
+    if (options.surface_fd >= 0) {
+        LOG_WARNING(Frontend,
+                    "suyu_gfx: --gfx-surface-fd only drives the Android AImageReader window; "
+                    "ignoring it on this platform");
+    }
+#endif
 #ifdef _WIN32
+    if (window_requested) {
         const auto renderer_backend = Settings::values.renderer_backend.GetValue();
         if (!RendererSupportsWindow(renderer_backend)) {
             LOG_WARNING(Frontend,
@@ -1311,12 +1361,37 @@ int main(int argc, char** argv) {
             std::printf("SUYU_GFX WINDOW mode=win32 hwnd=%p\n", window->NativeHandle());
             std::fflush(stdout);
         }
-#else
-        LOG_WARNING(Frontend,
-                    "suyu_gfx: --window is implemented for Win32 only; staying headless on this "
-                    "platform");
-#endif
     }
+#elif defined(__ANDROID__)
+    // The backend hands this process the hardware-buffer socket it owns; a real window is only
+    // meaningful with that socket, because the rendered buffers are presented by the UI process.
+    if (options.surface_fd >= 0) {
+        std::string window_error;
+        window = SuyuGfx::GfxWindow::Create(options.surface_fd, options.surface_width,
+                                            options.surface_height, window_error);
+        if (window == nullptr) {
+            LOG_ERROR(Frontend, "suyu_gfx: failed to create the Android presentation reader: {}",
+                      window_error);
+            return kExitWindow;
+        }
+        LOG_INFO(Frontend,
+                 "suyu_gfx: Android presentation reader created (fd {}, {}x{}); buffers are "
+                 "sent to the UI process",
+                 options.surface_fd, options.surface_width, options.surface_height);
+        std::printf("SUYU_GFX WINDOW mode=ahardwarebuffer fd=%d width=%u height=%u\n",
+                    options.surface_fd, options.surface_width, options.surface_height);
+        std::fflush(stdout);
+    } else if (window_requested) {
+        LOG_WARNING(Frontend,
+                    "suyu_gfx: --window needs --gfx-surface-fd on Android; staying headless");
+    }
+#else
+    if (window_requested) {
+        LOG_WARNING(Frontend,
+                    "suyu_gfx: --window is not implemented on this platform yet (only Win32 and "
+                    "Android have a presentation window); staying headless");
+    }
+#endif
 
     // 1. Guest memory. The backend passes the inherited host-memory handle on the command line.
     std::unique_ptr<Common::HostMemory> backing;
@@ -1673,3 +1748,5 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     return exit_code;
 }
+
+} // namespace SuyuGfx

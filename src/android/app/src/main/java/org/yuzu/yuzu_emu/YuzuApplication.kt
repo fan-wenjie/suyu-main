@@ -95,6 +95,10 @@ class YuzuApplication : Application() {
                 ParcelFileDescriptor.MODE_READ_ONLY
             )
             Os.setenv("SUYU_BACKEND_ID", fd.fd.toString(), true)
+            // D13: the split GPU process re-executes this same image (libsuyu.so) in its GPU role,
+            // so the backend has to know where the app's native libraries live. The environment is
+            // inherited across fork/exec; see docs/d13-multiplatform-process.md §3.3.
+            Os.setenv("SUYU_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
             // bionic linker resolves libpreload.so by absolute path and satisfies the
             // backend executable's DT_NEEDED (same trick as citrus).
             Os.setenv(

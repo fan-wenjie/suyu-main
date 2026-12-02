@@ -5,6 +5,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include <android/hardware_buffer.h>
@@ -16,9 +18,17 @@
 #include "ipc_transport.h"
 #include "common/logging/log.h"
 #include "input_common/drivers/android.h"
+#include "suyu_gfx/entry.h"
 
 static int hardwareBufferFd;
 static int vibratorFd;
+
+// D13: the GPU process only needs the presentation socket, not the control sockets. src/core reads
+// this when it spawns the GPU process and passes the number on the command line; the descriptor
+// itself is inherited across the execve() (the child clears FD_CLOEXEC before executing).
+extern "C" int suyu_android_gfx_surface_fd() {
+    return hardwareBufferFd;
+}
 
 static int socketpair(int fds[2]) {
     return socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
@@ -74,6 +84,14 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
     if (MAP_FAILED == virtual_base)
         return -1;
+    // D13: the split GPU process is this very image re-executed with SUYU_GFX_CHILD=1. It shares
+    // the app sandbox, the linker environment (LD_PRELOAD, adrenotools variables) and the inherited
+    // guest-memory/presentation descriptors, but none of the emulator's state: it runs the GPU
+    // stack only. See docs/d13-multiplatform-process.md §3.3.
+    const char* const gfx_role = std::getenv("SUYU_GFX_CHILD");
+    if (gfx_role != nullptr && std::strcmp(gfx_role, "1") == 0) {
+        return SuyuGfx::Run(argc, argv);
+    }
     if (fcntl(fileDescriptorFd, F_GETFD) < 0)
         return -2;
     if ((hardwareBufferFd = createFileDescriptor(fileDescriptorFd)) < 0)

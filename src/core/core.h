@@ -181,6 +181,24 @@ public:
     /// Shutdown the main emulated process.
     void ShutdownMainProcess();
 
+    /**
+     * True when the split GPU path was requested: SUYU_GFX_PROCESS=1, or on Android the
+     * `debug.suyu.gfx_process` system property. Only the exact value "1" enables it.
+     */
+    [[nodiscard]] static bool IsSplitGpuProcessRequested();
+
+    /// True when the GPU process image this platform launches exists (see GfxProcessExecutablePath).
+    [[nodiscard]] static bool IsGfxProcessAvailable();
+
+    /**
+     * True while the child process of the split GPU path is alive.
+     *
+     * This is what the frontend watchdog polls: a false result while emulation is powered on means
+     * the GPU process disappeared and presentation/submission cannot continue. Always false on the
+     * single-process path and after the child has been reaped.
+     */
+    [[nodiscard]] bool IsGfxChildProcessAlive();
+
     /// Check if the core is shutting down.
     [[nodiscard]] bool IsShuttingDown() const;
 
