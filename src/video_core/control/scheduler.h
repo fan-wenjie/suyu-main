@@ -12,9 +12,11 @@
 
 #include "video_core/dma_pusher.h"
 
-namespace Tegra {
+namespace VideoCore {
+class GpuBackend;
+} // namespace VideoCore
 
-class GPU;
+namespace Tegra {
 
 namespace Control {
 
@@ -22,7 +24,7 @@ struct ChannelState;
 
 class Scheduler {
 public:
-    void Push(GPU& gpu, s32 channel, CommandList&& entries);
+    void Push(VideoCore::GpuBackend& gpu, s32 channel, CommandList&& entries);
 
     void DeclareChannel(std::shared_ptr<ChannelState> new_channel);
 

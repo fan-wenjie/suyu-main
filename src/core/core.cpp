@@ -62,11 +62,51 @@
 #include "core/tools/renderdoc.h"
 #include "hid_core/hid_core.h"
 #include "network/network.h"
+#include "video_core/gpu_backend.h"
+#include "video_core/gpu_platform.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/renderer_base.h"
 #include "video_core/video_core.h"
 
 namespace Core {
+
+/// The emulator core's implementation of the narrow host-service interface the GPU stack sees.
+/// video_core never learns that a Core::System exists; everything it needs from the core is
+/// forwarded from here.
+class SystemGpuPlatform final : public VideoCore::GpuPlatform {
+public:
+    explicit SystemGpuPlatform(System& system_) : system{system_} {}
+    ~SystemGpuPlatform() override = default;
+
+    bool IsPoweredOn() override {
+        return system.IsPoweredOn();
+    }
+
+    void GatherGPUDirtyMemory(std::function<void(PAddr, std::size_t)>& callback) override {
+        system.GatherGPUDirtyMemory(callback);
+    }
+
+    u64 GetGPUTicks() override {
+        u64 gpu_tick = system.CoreTiming().GetGPUTicks();
+        const Settings::GpuOverclock overclock = Settings::values.fast_gpu_time.GetValue();
+        if (Settings::values.use_fast_gpu_time.GetValue() &&
+            overclock != Settings::GpuOverclock::Normal) {
+            gpu_tick /= 256 * u64(overclock);
+        }
+        return gpu_tick;
+    }
+
+    void EndGameFrame() override {
+        system.GetPerfStats().EndGameFrame();
+    }
+
+    void RegisterHostThread() override {
+        system.RegisterHostThread();
+    }
+
+private:
+    System& system;
+};
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path) {
@@ -110,7 +150,8 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
 struct System::Impl {
     explicit Impl(System& system)
         : kernel{system}, fs_controller{system}, hid_core{kernel}, cpu_manager{system},
-          reporter{system}, applet_manager{system}, frontend_applets{system}, profile_manager{} {}
+          reporter{system}, applet_manager{system}, frontend_applets{system}, profile_manager{},
+          gpu_platform{system} {}
 
     u64 program_id;
 
@@ -271,10 +312,10 @@ struct System::Impl {
     }
 
     SystemResultStatus SetupForApplicationProcess(System& system, Frontend::EmuWindow& emu_window) {
-        LOG_INFO(Core, "SetupForApplicationProcess: host1x_core");
-        host1x_core.emplace(system);
-        LOG_INFO(Core, "SetupForApplicationProcess: CreateGPU");
-        VideoCore::CreateGPU(gpu_core, emu_window, system);
+        // The GPU backend owns Host1x (and therefore the GMMU/SMMU), so creating the GPU creates
+        // the Host1x instance too. There is no separate host1x_core member any more.
+        LOG_INFO(Core, "SetupForApplicationProcess: CreateGPU (owns Host1x)");
+        gpu_core = VideoCore::CreateGPU(emu_window, gpu_platform, *device_memory);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
         LOG_INFO(Core, "SetupForApplicationProcess: CreateGPU done");
@@ -458,7 +499,6 @@ struct System::Impl {
         app_loader.reset();
         audio_core.reset();
         gpu_core.reset();
-        host1x_core.reset();
         perf_stats.reset();
         cpu_manager.Shutdown();
         debugger.reset();
@@ -520,13 +560,16 @@ struct System::Impl {
     std::optional<Service::KernelHelpers::ServiceContext> general_channel_context;
     std::optional<Service::Event> general_channel_event;
     std::optional<Core::PerfStats> perf_stats;
-    std::optional<Tegra::Host1x::Host1x> host1x_core;
     std::optional<Core::DeviceMemory> device_memory;
     std::optional<AudioCore::AudioCore> audio_core;
     std::optional<Memory::CheatEngine> cheat_engine;
     std::optional<Tools::Freezer> memory_freezer;
     std::optional<Tools::RenderdocAPI> renderdoc_api;
-    std::optional<Tegra::GPU> gpu_core;
+
+    /// Host services handed to the GPU stack. Declared before `gpu_core` so that it outlives the
+    /// GPU backend that references it.
+    SystemGpuPlatform gpu_platform;
+    std::unique_ptr<VideoCore::GpuBackend> gpu_core;
 
     std::array<Core::GPUDirtyMemoryManager, Core::Hardware::NUM_CPU_CORES> gpu_dirty_memory_managers;
     std::vector<std::vector<u8>> user_channel;
@@ -716,20 +759,20 @@ const Core::Memory::Memory& System::ApplicationMemory() const {
     return impl->kernel.ApplicationProcess()->GetMemory();
 }
 
-Tegra::GPU& System::GPU() {
+VideoCore::GpuBackend& System::GPU() {
     return *impl->gpu_core;
 }
 
-const Tegra::GPU& System::GPU() const {
+const VideoCore::GpuBackend& System::GPU() const {
     return *impl->gpu_core;
 }
 
 Tegra::Host1x::Host1x& System::Host1x() {
-    return *impl->host1x_core;
+    return impl->gpu_core->Host1x();
 }
 
 const Tegra::Host1x::Host1x& System::Host1x() const {
-    return *impl->host1x_core;
+    return impl->gpu_core->Host1x();
 }
 
 VideoCore::RendererBase& System::Renderer() {

@@ -8,11 +8,11 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
-#include "core/core.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/control/scheduler.h"
 #include "video_core/dma_pusher.h"
-#include "video_core/gpu.h"
+#include "video_core/gpu_backend.h"
+#include "video_core/gpu_platform.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/renderer_vulkan/vk_stall_probe.h"
 #include "video_core/host1x/host1x.h"
@@ -20,8 +20,9 @@
 
 namespace VideoCommon::GPUThread {
 
-ThreadManager::ThreadManager(Core::System& system_)
-    : system{system_}
+ThreadManager::ThreadManager(VideoCore::GpuPlatform& platform_, VideoCore::GpuBackend& gpu_)
+    : platform{platform_}
+    , gpu{gpu_}
 {}
 
 ThreadManager::~ThreadManager() = default;
@@ -31,7 +32,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
     thread = std::jthread([&](std::stop_token stop_token) {
         Common::SetCurrentThreadName("GPU");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
-        system.RegisterHostThread();
+        platform.RegisterHostThread();
 
         auto current_context = context.Acquire();
         CommandDataContainer next;
@@ -44,9 +45,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 break;
             }
             if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
-                scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
+                scheduler.Push(gpu, submit_list->channel, std::move(submit_list->entries));
             } else if (std::holds_alternative<GPUTickCommand>(next.data)) {
-                system.GPU().TickWork();
+                gpu.TickWork();
             } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {
                 renderer.ReadRasterizer()->FlushRegion(flush->addr, flush->size);
             } else if (const auto* invalidate = std::get_if<InvalidateRegionCommand>(&next.data)) {
@@ -102,7 +103,6 @@ void ThreadManager::FlushAndInvalidateRegion(DAddr addr, u64 size, bool is_async
         if (!is_async) {
             PushCommand(FlushRegionCommand(addr, size), false, is_async);
         } else {
-            auto& gpu = system.GPU();
             const u64 fence = gpu.RequestFlush(addr, size);
             TickGPU(is_async);
             gpu.WaitForSyncOperation(fence);

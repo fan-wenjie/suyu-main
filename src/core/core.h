@@ -95,6 +95,7 @@ class Host1x;
 } // namespace Tegra
 
 namespace VideoCore {
+class GpuBackend;
 class RendererBase;
 } // namespace VideoCore
 
@@ -262,12 +263,14 @@ public:
     [[nodiscard]] const Core::Memory::Memory& ApplicationMemory() const;
 
     /// Gets a mutable reference to the GPU interface
-    [[nodiscard]] Tegra::GPU& GPU();
+    [[nodiscard]] VideoCore::GpuBackend& GPU();
 
     /// Gets an immutable reference to the GPU interface.
-    [[nodiscard]] const Tegra::GPU& GPU() const;
+    [[nodiscard]] const VideoCore::GpuBackend& GPU() const;
 
-    /// Gets a mutable reference to the Host1x interface
+    /// Gets a mutable reference to the Host1x interface. Host1x is owned by the GPU backend, so
+    /// this simply forwards to GPU().Host1x(); the signature is kept so that call sites do not
+    /// care who owns it.
     [[nodiscard]] Tegra::Host1x::Host1x& Host1x();
 
     /// Gets an immutable reference to the Host1x interface.

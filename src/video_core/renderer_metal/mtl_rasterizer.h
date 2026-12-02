@@ -12,10 +12,6 @@
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_texture_cache.h"
 
-namespace Core {
-class System;
-}
-
 namespace Metal {
 
 class Device;

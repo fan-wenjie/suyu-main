@@ -16,10 +16,6 @@
 #include "common/scratch_buffer.h"
 #include "video_core/engines/engine_interface.h"
 
-namespace Core {
-class System;
-}
-
 namespace Tegra {
 class MemoryManager;
 }
@@ -245,10 +241,10 @@ public:
     ~MaxwellDMA() override;
 
     /// Write the value to the register identified by method.
-    void CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) override;
+    void CallMethod(u32 method, u32 method_argument, bool is_last_call) override;
 
     /// Write multiple values to the register identified by method.
-    void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
+    void CallMultiMethod(u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
 
 private:
     /// Performs the copy from the source buffer to the destination buffer as configured in the
@@ -263,7 +259,7 @@ private:
 
     void ReleaseSemaphore();
 
-    void ConsumeSinkImpl(Core::System& system) override;
+    void ConsumeSinkImpl() override;
 
     MemoryManager& memory_manager;
     VideoCore::RasterizerInterface* rasterizer = nullptr;

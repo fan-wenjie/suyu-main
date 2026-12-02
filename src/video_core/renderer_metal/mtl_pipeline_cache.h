@@ -27,10 +27,6 @@
 #include "video_core/renderer_metal/mtl_texture_cache.h"
 #include "video_core/shader_cache.h"
 
-namespace Core {
-class System;
-}
-
 namespace Shader::IR {
 struct Program;
 }

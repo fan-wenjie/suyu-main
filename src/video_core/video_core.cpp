@@ -11,9 +11,10 @@
 
 #include "common/logging.h"
 #include "common/settings.h"
-#include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
+#include "video_core/gpu.h"
+#include "video_core/gpu_backend.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/renderer_base.h"
@@ -26,8 +27,8 @@
 
 namespace {
 
-std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::System& system, Core::Frontend::EmuWindow& emu_window, Tegra::GPU& gpu, std::unique_ptr<Core::Frontend::GraphicsContext> context) {
-    [[maybe_unused]] auto& device_memory = system.Host1x().MemoryManager();
+std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::Frontend::EmuWindow& emu_window, Tegra::GPU& gpu, std::unique_ptr<Core::Frontend::GraphicsContext> context) {
+    auto& device_memory = gpu.Host1x().MemoryManager();
     switch (Settings::values.renderer_backend.GetValue()) {
 #ifdef HAS_OPENGL
     case Settings::RendererBackend::OpenGL_GLSL:
@@ -48,23 +49,25 @@ std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::System& system, Co
 
 namespace VideoCore {
 
-/// @brief Creates an emulated GPU instance using the given system context.
-void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window, Core::System& system) {
+/// @brief Creates an emulated GPU instance using the given host platform and guest device memory.
+std::unique_ptr<GpuBackend> CreateGPU(Core::Frontend::EmuWindow& emu_window,
+                                      GpuPlatform& platform,
+                                      Core::DeviceMemory& device_memory) {
     Settings::UpdateRescalingInfo();
 
     const auto nvdec_value = Settings::values.nvdec_emulation.GetValue();
     const bool use_nvdec = nvdec_value != Settings::NvdecEmulation::Off;
     const bool use_async = Settings::values.use_asynchronous_gpu_emulation.GetValue();
-    gpu.emplace(system, use_async, use_nvdec);
+    auto gpu = std::make_unique<Tegra::GPU>(platform, device_memory, use_async, use_nvdec);
     auto context = emu_window.CreateSharedContext();
     auto scope = context->Acquire();
     try {
-        auto renderer = CreateRenderer(system, emu_window, *gpu, std::move(context));
+        auto renderer = CreateRenderer(emu_window, *gpu, std::move(context));
         gpu->BindRenderer(std::move(renderer));
     } catch (const std::exception& exception) {
         scope.Cancel();
         LOG_ERROR(HW_GPU, "Failed to initialize GPU: {}", exception.what());
-        gpu.reset();
+        return nullptr;
     } catch (...) {
         // CreateRenderer owns the context once it is called, and the unwind that got us here has
         // already destroyed it, so the guard must be cancelled before it can reach DoneCurrent()
@@ -79,8 +82,19 @@ void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_wi
 #else
         LOG_ERROR(HW_GPU, "Failed to initialize GPU: unhandled exception of unknown type");
 #endif
-        gpu.reset();
+        return nullptr;
     }
+    return gpu;
+}
+
+std::unique_ptr<GpuBackend> CreateRemoteGPU(const std::string& channel,
+                                            const std::array<u8, 0x20>& build_id) {
+    // P1 reserves the entry point only: the transport (P3) and the frontend process (P4) that would
+    // serve this proxy do not exist yet, so there is nothing to connect to.
+    (void)channel;
+    (void)build_id;
+    LOG_ERROR(HW_GPU, "Remote GPU backend not implemented yet");
+    return nullptr;
 }
 
 } // namespace VideoCore

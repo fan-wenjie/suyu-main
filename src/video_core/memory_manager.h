@@ -27,20 +27,16 @@ namespace VideoCore {
 class RasterizerInterface;
 }
 
-namespace Core {
-class System;
-} // namespace Core
-
 namespace Tegra {
 
 class MemoryManager final {
 public:
-    explicit MemoryManager(Core::System& system_, u64 address_space_bits_ = 40,
+    /// Constructs a GMMU on top of the given device memory interface. It takes the device memory
+    /// manager by reference so that the owner of device memory (Host1x, itself owned by the GPU
+    /// backend) is explicit in the type.
+    explicit MemoryManager(MaxwellDeviceMemoryManager& memory_, u64 address_space_bits_ = 40,
                            GPUVAddr split_address = 1ULL << 34, u64 big_page_bits_ = 16,
                            u64 page_bits_ = 12);
-    explicit MemoryManager(Core::System& system_, MaxwellDeviceMemoryManager& memory_,
-                           u64 address_space_bits_ = 40, GPUVAddr split_address = 1ULL << 34,
-                           u64 big_page_bits_ = 16, u64 page_bits_ = 12);
     ~MemoryManager();
 
     static constexpr bool HAS_FLUSH_INVALIDATION = true;
@@ -191,7 +187,6 @@ private:
             std::pair<std::conditional_t<is_gpu_address, GPUVAddr, DAddr>, std::size_t>, 32>&
             result) const;
 
-    Core::System& system;
     MaxwellDeviceMemoryManager& memory;
 
     const u64 address_space_bits;
